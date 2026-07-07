@@ -22,6 +22,7 @@ const (
 	VaultService_GetAgentManifest_FullMethodName = "/rune.vault.v1.VaultService/GetAgentManifest"
 	VaultService_Insert_FullMethodName           = "/rune.vault.v1.VaultService/Insert"
 	VaultService_Search_FullMethodName           = "/rune.vault.v1.VaultService/Search"
+	VaultService_GetPermissions_FullMethodName   = "/rune.vault.v1.VaultService/GetPermissions"
 )
 
 // VaultServiceClient is the client API for VaultService service.
@@ -44,6 +45,11 @@ type VaultServiceClient interface {
 	// score blobs (SecKey), ranks, resolves and opens metadata (agent_dek), and
 	// returns ranked plaintext hits.
 	Search(ctx context.Context, in *SearchRequest, opts ...grpc.CallOption) (*SearchResponse, error)
+	// Returns the caller's own memberships and the depth-annotated group tree
+	// they can reach by effective role (recall scope) — requirements 4 and 12.
+	// include_member_roles adds the per-user (group, role) listing and is
+	// restricted to the organization admin (plan §5, §6-D8, D11).
+	GetPermissions(ctx context.Context, in *GetPermissionsRequest, opts ...grpc.CallOption) (*GetPermissionsResponse, error)
 }
 
 type vaultServiceClient struct {
@@ -84,6 +90,16 @@ func (c *vaultServiceClient) Search(ctx context.Context, in *SearchRequest, opts
 	return out, nil
 }
 
+func (c *vaultServiceClient) GetPermissions(ctx context.Context, in *GetPermissionsRequest, opts ...grpc.CallOption) (*GetPermissionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetPermissionsResponse)
+	err := c.cc.Invoke(ctx, VaultService_GetPermissions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VaultServiceServer is the server API for VaultService service.
 // All implementations must embed UnimplementedVaultServiceServer
 // for forward compatibility.
@@ -104,6 +120,11 @@ type VaultServiceServer interface {
 	// score blobs (SecKey), ranks, resolves and opens metadata (agent_dek), and
 	// returns ranked plaintext hits.
 	Search(context.Context, *SearchRequest) (*SearchResponse, error)
+	// Returns the caller's own memberships and the depth-annotated group tree
+	// they can reach by effective role (recall scope) — requirements 4 and 12.
+	// include_member_roles adds the per-user (group, role) listing and is
+	// restricted to the organization admin (plan §5, §6-D8, D11).
+	GetPermissions(context.Context, *GetPermissionsRequest) (*GetPermissionsResponse, error)
 	mustEmbedUnimplementedVaultServiceServer()
 }
 
@@ -122,6 +143,9 @@ func (UnimplementedVaultServiceServer) Insert(context.Context, *InsertRequest) (
 }
 func (UnimplementedVaultServiceServer) Search(context.Context, *SearchRequest) (*SearchResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Search not implemented")
+}
+func (UnimplementedVaultServiceServer) GetPermissions(context.Context, *GetPermissionsRequest) (*GetPermissionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetPermissions not implemented")
 }
 func (UnimplementedVaultServiceServer) mustEmbedUnimplementedVaultServiceServer() {}
 func (UnimplementedVaultServiceServer) testEmbeddedByValue()                      {}
@@ -198,6 +222,24 @@ func _VaultService_Search_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VaultService_GetPermissions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetPermissionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VaultServiceServer).GetPermissions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VaultService_GetPermissions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VaultServiceServer).GetPermissions(ctx, req.(*GetPermissionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VaultService_ServiceDesc is the grpc.ServiceDesc for VaultService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -216,6 +258,10 @@ var VaultService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Search",
 			Handler:    _VaultService_Search_Handler,
+		},
+		{
+			MethodName: "GetPermissions",
+			Handler:    _VaultService_GetPermissions_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

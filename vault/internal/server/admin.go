@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
 
@@ -146,9 +147,14 @@ func buildAdminMux(v *Vault) http.Handler {
 	mux.HandleFunc("DELETE /tokens/{user}", func(w http.ResponseWriter, r *http.Request) {
 		user := r.PathValue("user")
 		if v.Tokens().RevokeToken(user) {
-			writeJSON(w, http.StatusOK, map[string]string{
-				"message": fmt.Sprintf("Revoked token for '%s'", user),
-			})
+			// Token gone = identity gone: drop group memberships in the
+			// same flow so the two YAML stores cannot drift (plan §6-D2).
+			removed := v.Groups().RemoveUser(user)
+			msg := fmt.Sprintf("Revoked token for '%s'", user)
+			if removed > 0 {
+				msg = fmt.Sprintf("%s and removed %d group membership(s)", msg, removed)
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"message": msg})
 			return
 		}
 		writeError(w, http.StatusNotFound, fmt.Sprintf("No token found for user '%s'", user))
@@ -232,12 +238,184 @@ func buildAdminMux(v *Vault) http.Handler {
 		})
 	})
 
+	// ── group RBAC routes ──────────────────────────────────────────────
+	// Plan §6-D8 layer 1: the local admin socket is an operator surface —
+	// full power plus audit. The §5 grant judge (groups.CanGrant) is NOT
+	// enforced here because a socket connection carries no identity; every
+	// mutation records "local-admin:<actor>" instead. The judge is
+	// enforced where authenticated identities exist (M2b RPC layer).
+
+	mux.HandleFunc("GET /groups", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"groups": v.Groups().ListGroups()})
+	})
+
+	mux.HandleFunc("GET /memberships", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"memberships": v.Groups().ListMemberships()})
+	})
+
+	mux.HandleFunc("POST /groups", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name   string `json:"name"`
+			Parent string `json:"parent"`
+			Actor  string `json:"actor"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.Name == "" {
+			writeError(w, http.StatusBadRequest, "Missing required field: name")
+			return
+		}
+		g, err := v.Groups().CreateGroup(body.Name, body.Parent)
+		if err != nil {
+			writeGroupError(w, err)
+			return
+		}
+		auditAdminGroup(v, "admin.group.create", body.Actor)
+		writeJSON(w, http.StatusCreated, g)
+	})
+
+	mux.HandleFunc("PUT /groups/{ref}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name  string `json:"name"`
+			Actor string `json:"actor"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.Name == "" {
+			writeError(w, http.StatusBadRequest, "Missing required field: name")
+			return
+		}
+		g, err := v.Groups().RenameGroup(r.PathValue("ref"), body.Name)
+		if err != nil {
+			writeGroupError(w, err)
+			return
+		}
+		auditAdminGroup(v, "admin.group.rename", body.Actor)
+		writeJSON(w, http.StatusOK, g)
+	})
+
+	mux.HandleFunc("DELETE /groups/{ref}", func(w http.ResponseWriter, r *http.Request) {
+		actor := r.URL.Query().Get("actor")
+		g, err := v.Groups().DeleteGroup(r.PathValue("ref"), v.TagStats())
+		if err != nil {
+			writeGroupError(w, err)
+			return
+		}
+		auditAdminGroup(v, "admin.group.delete", actor)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"message": fmt.Sprintf("Deleted group '%s' (%s)", g.Name, g.ID),
+		})
+	})
+
+	mux.HandleFunc("POST /groups/{ref}/grant", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			User  string `json:"user"`
+			Role  string `json:"role"`
+			Actor string `json:"actor"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.User == "" || body.Role == "" {
+			writeError(w, http.StatusBadRequest, "Missing required fields: user, role")
+			return
+		}
+		role, err := groups.ParseRole(body.Role)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		m, err := v.Groups().Grant(body.User, r.PathValue("ref"), role, localAdminActor(body.Actor))
+		if err != nil {
+			writeGroupError(w, err)
+			return
+		}
+		auditAdminGroup(v, "admin.group.grant", body.Actor)
+		writeJSON(w, http.StatusCreated, m)
+	})
+
+	mux.HandleFunc("POST /groups/{ref}/revoke", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			User  string `json:"user"`
+			Actor string `json:"actor"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.User == "" {
+			writeError(w, http.StatusBadRequest, "Missing required field: user")
+			return
+		}
+		ok, err := v.Groups().Revoke(body.User, r.PathValue("ref"))
+		if err != nil {
+			writeGroupError(w, err)
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusNotFound,
+				fmt.Sprintf("No membership for user '%s' on group '%s'", body.User, r.PathValue("ref")))
+			return
+		}
+		auditAdminGroup(v, "admin.group.revoke", body.Actor)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"message": fmt.Sprintf("Revoked membership of '%s' on group '%s'", body.User, r.PathValue("ref")),
+		})
+	})
+
 	// 404 fallback for routes that didn't match.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("No route for %s %s", r.Method, r.URL.Path))
 	})
 
 	return mux
+}
+
+// localAdminActor builds the audit identity for admin-socket mutations
+// (plan §6-D8: socket access is not an identity, so mutations record the
+// operator-declared --actor value under the "local-admin:" prefix).
+func localAdminActor(actor string) string {
+	if actor == "" {
+		actor = "unknown"
+	}
+	return "local-admin:" + actor
+}
+
+// auditAdminGroup emits an audit entry for a group mutation performed
+// over the admin socket.
+func auditAdminGroup(v *Vault, method, actor string) {
+	if v.audit == nil || !v.audit.Enabled() {
+		return
+	}
+	v.audit.Log(AuditEntry{
+		Timestamp: nowUTCISO(),
+		UserID:    localAdminActor(actor),
+		Method:    method,
+		Status:    "success",
+		SourceIP:  "admin-uds",
+	})
+}
+
+// writeGroupError maps groups package errors onto admin HTTP statuses:
+// unknown group → 404, blocked delete / duplicate name → 409, rest → 400.
+func writeGroupError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.As(err, new(groups.ErrGroupNotFound)):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.As(err, new(groups.ErrDuplicateName)),
+		errors.As(err, new(groups.ErrHasChildren)),
+		errors.As(err, new(groups.ErrHasMembers)),
+		errors.As(err, new(groups.ErrSoleTagRecords)),
+		errors.As(err, new(groups.ErrTagStatsUnavailable)):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 func tokenJSON(t *tokens.Token) map[string]any {

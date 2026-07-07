@@ -127,7 +127,13 @@ type InsertRequest struct {
 	// Plaintext embedding (runed output). Length must equal the configured dim.
 	Vector []float32 `protobuf:"fixed32,2,rep,packed,name=vector,proto3" json:"vector,omitempty"`
 	// Plaintext metadata JSON. Vault seals it (agent_dek) before storing; may be empty.
-	Metadata      string `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Metadata string `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// Optional capture-time group selection (plan §6-D6): the DIRECT groups
+	// (role >= write) to tag this item with. Empty = all of the caller's direct
+	// write groups. Values are group ids or unique names; the vault resolves and
+	// validates them. Inherited descendant groups are rejected so a superior's
+	// memory never leaks downward (plan §0 top-priority invariant).
+	ShareGroups   []string `protobuf:"bytes,4,rep,name=share_groups,json=shareGroups,proto3" json:"share_groups,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -181,6 +187,13 @@ func (x *InsertRequest) GetMetadata() string {
 		return x.Metadata
 	}
 	return ""
+}
+
+func (x *InsertRequest) GetShareGroups() []string {
+	if x != nil {
+		return x.ShareGroups
+	}
+	return nil
 }
 
 type InsertResponse struct {
@@ -410,6 +423,353 @@ func (x *SearchResponse) GetError() string {
 	return ""
 }
 
+type GetPermissionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Auth token. Required, fixed 36 chars.
+	Token string `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	// Optional: restrict the returned tree to this group's subtree (id or name).
+	RootGroup string `protobuf:"bytes,2,opt,name=root_group,json=rootGroup,proto3" json:"root_group,omitempty"`
+	// When true, populate member_roles with the org-wide per-user (group, role)
+	// listing. Organization admin only — a non-admin request is PermissionDenied.
+	IncludeMemberRoles bool `protobuf:"varint,3,opt,name=include_member_roles,json=includeMemberRoles,proto3" json:"include_member_roles,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *GetPermissionsRequest) Reset() {
+	*x = GetPermissionsRequest{}
+	mi := &file_vault_service_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetPermissionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetPermissionsRequest) ProtoMessage() {}
+
+func (x *GetPermissionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetPermissionsRequest.ProtoReflect.Descriptor instead.
+func (*GetPermissionsRequest) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *GetPermissionsRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *GetPermissionsRequest) GetRootGroup() string {
+	if x != nil {
+		return x.RootGroup
+	}
+	return ""
+}
+
+func (x *GetPermissionsRequest) GetIncludeMemberRoles() bool {
+	if x != nil {
+		return x.IncludeMemberRoles
+	}
+	return false
+}
+
+// MembershipEntry is one direct (group, role) binding the caller holds.
+type MembershipEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	GroupName     string                 `protobuf:"bytes,2,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
+	Role          string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"` // read | write | edit
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MembershipEntry) Reset() {
+	*x = MembershipEntry{}
+	mi := &file_vault_service_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MembershipEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MembershipEntry) ProtoMessage() {}
+
+func (x *MembershipEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MembershipEntry.ProtoReflect.Descriptor instead.
+func (*MembershipEntry) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *MembershipEntry) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *MembershipEntry) GetGroupName() string {
+	if x != nil {
+		return x.GroupName
+	}
+	return ""
+}
+
+func (x *MembershipEntry) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+// TreeNode is one group the caller can reach by effective role, depth-annotated.
+type TreeNode struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	ParentId      string                 `protobuf:"bytes,3,opt,name=parent_id,json=parentId,proto3" json:"parent_id,omitempty"` // empty for a root group
+	Depth         int32                  `protobuf:"varint,4,opt,name=depth,proto3" json:"depth,omitempty"`                      // 0 = root of the group tree
+	EffectiveRole string                 `protobuf:"bytes,5,opt,name=effective_role,json=effectiveRole,proto3" json:"effective_role,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TreeNode) Reset() {
+	*x = TreeNode{}
+	mi := &file_vault_service_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TreeNode) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TreeNode) ProtoMessage() {}
+
+func (x *TreeNode) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TreeNode.ProtoReflect.Descriptor instead.
+func (*TreeNode) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *TreeNode) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *TreeNode) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *TreeNode) GetParentId() string {
+	if x != nil {
+		return x.ParentId
+	}
+	return ""
+}
+
+func (x *TreeNode) GetDepth() int32 {
+	if x != nil {
+		return x.Depth
+	}
+	return 0
+}
+
+func (x *TreeNode) GetEffectiveRole() string {
+	if x != nil {
+		return x.EffectiveRole
+	}
+	return ""
+}
+
+// MemberRole is one org-wide (user, group, role) row (admin-only listing).
+type MemberRole struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	User          string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"` // email (the person key, plan §0)
+	GroupId       string                 `protobuf:"bytes,2,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	GroupName     string                 `protobuf:"bytes,3,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
+	Role          string                 `protobuf:"bytes,4,opt,name=role,proto3" json:"role,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemberRole) Reset() {
+	*x = MemberRole{}
+	mi := &file_vault_service_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemberRole) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemberRole) ProtoMessage() {}
+
+func (x *MemberRole) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemberRole.ProtoReflect.Descriptor instead.
+func (*MemberRole) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *MemberRole) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
+}
+
+func (x *MemberRole) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *MemberRole) GetGroupName() string {
+	if x != nil {
+		return x.GroupName
+	}
+	return ""
+}
+
+func (x *MemberRole) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+type GetPermissionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Me            string                 `protobuf:"bytes,1,opt,name=me,proto3" json:"me,omitempty"`                                      // caller email
+	Memberships   []*MembershipEntry     `protobuf:"bytes,2,rep,name=memberships,proto3" json:"memberships,omitempty"`                    // caller's direct bindings
+	Tree          []*TreeNode            `protobuf:"bytes,3,rep,name=tree,proto3" json:"tree,omitempty"`                                  // reachable groups, depth-annotated
+	MemberRoles   []*MemberRole          `protobuf:"bytes,4,rep,name=member_roles,json=memberRoles,proto3" json:"member_roles,omitempty"` // populated only for admin + include_member_roles
+	Error         string                 `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`                                // Non-empty on error
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetPermissionsResponse) Reset() {
+	*x = GetPermissionsResponse{}
+	mi := &file_vault_service_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetPermissionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetPermissionsResponse) ProtoMessage() {}
+
+func (x *GetPermissionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetPermissionsResponse.ProtoReflect.Descriptor instead.
+func (*GetPermissionsResponse) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *GetPermissionsResponse) GetMe() string {
+	if x != nil {
+		return x.Me
+	}
+	return ""
+}
+
+func (x *GetPermissionsResponse) GetMemberships() []*MembershipEntry {
+	if x != nil {
+		return x.Memberships
+	}
+	return nil
+}
+
+func (x *GetPermissionsResponse) GetTree() []*TreeNode {
+	if x != nil {
+		return x.Tree
+	}
+	return nil
+}
+
+func (x *GetPermissionsResponse) GetMemberRoles() []*MemberRole {
+	if x != nil {
+		return x.MemberRoles
+	}
+	return nil
+}
+
+func (x *GetPermissionsResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 var File_vault_service_proto protoreflect.FileDescriptor
 
 const file_vault_service_proto_rawDesc = "" +
@@ -419,11 +779,12 @@ const file_vault_service_proto_rawDesc = "" +
 	"\x05token\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10$\x18$R\x05token\"U\n" +
 	"\x18GetAgentManifestResponse\x12#\n" +
 	"\rmanifest_json\x18\x01 \x01(\tR\fmanifestJson\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"n\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\x91\x01\n" +
 	"\rInsertRequest\x12\x1f\n" +
 	"\x05token\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10$\x18$R\x05token\x12 \n" +
 	"\x06vector\x18\x02 \x03(\x02B\b\xbaH\x05\x92\x01\x02\b\x01R\x06vector\x12\x1a\n" +
-	"\bmetadata\x18\x03 \x01(\tR\bmetadata\"6\n" +
+	"\bmetadata\x18\x03 \x01(\tR\bmetadata\x12!\n" +
+	"\fshare_groups\x18\x04 \x03(\tR\vshareGroups\"6\n" +
 	"\x0eInsertResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\"s\n" +
@@ -438,11 +799,41 @@ const file_vault_service_proto_rawDesc = "" +
 	"\bmetadata\x18\x03 \x01(\tR\bmetadata\"T\n" +
 	"\x0eSearchResponse\x12,\n" +
 	"\x04hits\x18\x01 \x03(\v2\x18.rune.vault.v1.SearchHitR\x04hits\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error2\x81\x02\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\x89\x01\n" +
+	"\x15GetPermissionsRequest\x12\x1f\n" +
+	"\x05token\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10$\x18$R\x05token\x12\x1d\n" +
+	"\n" +
+	"root_group\x18\x02 \x01(\tR\trootGroup\x120\n" +
+	"\x14include_member_roles\x18\x03 \x01(\bR\x12includeMemberRoles\"_\n" +
+	"\x0fMembershipEntry\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x1d\n" +
+	"\n" +
+	"group_name\x18\x02 \x01(\tR\tgroupName\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\"\x93\x01\n" +
+	"\bTreeNode\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1b\n" +
+	"\tparent_id\x18\x03 \x01(\tR\bparentId\x12\x14\n" +
+	"\x05depth\x18\x04 \x01(\x05R\x05depth\x12%\n" +
+	"\x0eeffective_role\x18\x05 \x01(\tR\reffectiveRole\"n\n" +
+	"\n" +
+	"MemberRole\x12\x12\n" +
+	"\x04user\x18\x01 \x01(\tR\x04user\x12\x19\n" +
+	"\bgroup_id\x18\x02 \x01(\tR\agroupId\x12\x1d\n" +
+	"\n" +
+	"group_name\x18\x03 \x01(\tR\tgroupName\x12\x12\n" +
+	"\x04role\x18\x04 \x01(\tR\x04role\"\xeb\x01\n" +
+	"\x16GetPermissionsResponse\x12\x0e\n" +
+	"\x02me\x18\x01 \x01(\tR\x02me\x12@\n" +
+	"\vmemberships\x18\x02 \x03(\v2\x1e.rune.vault.v1.MembershipEntryR\vmemberships\x12+\n" +
+	"\x04tree\x18\x03 \x03(\v2\x17.rune.vault.v1.TreeNodeR\x04tree\x12<\n" +
+	"\fmember_roles\x18\x04 \x03(\v2\x19.rune.vault.v1.MemberRoleR\vmemberRoles\x12\x14\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error2\xe0\x02\n" +
 	"\fVaultService\x12c\n" +
 	"\x10GetAgentManifest\x12&.rune.vault.v1.GetAgentManifestRequest\x1a'.rune.vault.v1.GetAgentManifestResponse\x12E\n" +
 	"\x06Insert\x12\x1c.rune.vault.v1.InsertRequest\x1a\x1d.rune.vault.v1.InsertResponse\x12E\n" +
-	"\x06Search\x12\x1c.rune.vault.v1.SearchRequest\x1a\x1d.rune.vault.v1.SearchResponseb\x06proto3"
+	"\x06Search\x12\x1c.rune.vault.v1.SearchRequest\x1a\x1d.rune.vault.v1.SearchResponse\x12]\n" +
+	"\x0eGetPermissions\x12$.rune.vault.v1.GetPermissionsRequest\x1a%.rune.vault.v1.GetPermissionsResponseb\x06proto3"
 
 var (
 	file_vault_service_proto_rawDescOnce sync.Once
@@ -456,7 +847,7 @@ func file_vault_service_proto_rawDescGZIP() []byte {
 	return file_vault_service_proto_rawDescData
 }
 
-var file_vault_service_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_vault_service_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_vault_service_proto_goTypes = []any{
 	(*GetAgentManifestRequest)(nil),  // 0: rune.vault.v1.GetAgentManifestRequest
 	(*GetAgentManifestResponse)(nil), // 1: rune.vault.v1.GetAgentManifestResponse
@@ -465,20 +856,30 @@ var file_vault_service_proto_goTypes = []any{
 	(*SearchRequest)(nil),            // 4: rune.vault.v1.SearchRequest
 	(*SearchHit)(nil),                // 5: rune.vault.v1.SearchHit
 	(*SearchResponse)(nil),           // 6: rune.vault.v1.SearchResponse
+	(*GetPermissionsRequest)(nil),    // 7: rune.vault.v1.GetPermissionsRequest
+	(*MembershipEntry)(nil),          // 8: rune.vault.v1.MembershipEntry
+	(*TreeNode)(nil),                 // 9: rune.vault.v1.TreeNode
+	(*MemberRole)(nil),               // 10: rune.vault.v1.MemberRole
+	(*GetPermissionsResponse)(nil),   // 11: rune.vault.v1.GetPermissionsResponse
 }
 var file_vault_service_proto_depIdxs = []int32{
-	5, // 0: rune.vault.v1.SearchResponse.hits:type_name -> rune.vault.v1.SearchHit
-	0, // 1: rune.vault.v1.VaultService.GetAgentManifest:input_type -> rune.vault.v1.GetAgentManifestRequest
-	2, // 2: rune.vault.v1.VaultService.Insert:input_type -> rune.vault.v1.InsertRequest
-	4, // 3: rune.vault.v1.VaultService.Search:input_type -> rune.vault.v1.SearchRequest
-	1, // 4: rune.vault.v1.VaultService.GetAgentManifest:output_type -> rune.vault.v1.GetAgentManifestResponse
-	3, // 5: rune.vault.v1.VaultService.Insert:output_type -> rune.vault.v1.InsertResponse
-	6, // 6: rune.vault.v1.VaultService.Search:output_type -> rune.vault.v1.SearchResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	5,  // 0: rune.vault.v1.SearchResponse.hits:type_name -> rune.vault.v1.SearchHit
+	8,  // 1: rune.vault.v1.GetPermissionsResponse.memberships:type_name -> rune.vault.v1.MembershipEntry
+	9,  // 2: rune.vault.v1.GetPermissionsResponse.tree:type_name -> rune.vault.v1.TreeNode
+	10, // 3: rune.vault.v1.GetPermissionsResponse.member_roles:type_name -> rune.vault.v1.MemberRole
+	0,  // 4: rune.vault.v1.VaultService.GetAgentManifest:input_type -> rune.vault.v1.GetAgentManifestRequest
+	2,  // 5: rune.vault.v1.VaultService.Insert:input_type -> rune.vault.v1.InsertRequest
+	4,  // 6: rune.vault.v1.VaultService.Search:input_type -> rune.vault.v1.SearchRequest
+	7,  // 7: rune.vault.v1.VaultService.GetPermissions:input_type -> rune.vault.v1.GetPermissionsRequest
+	1,  // 8: rune.vault.v1.VaultService.GetAgentManifest:output_type -> rune.vault.v1.GetAgentManifestResponse
+	3,  // 9: rune.vault.v1.VaultService.Insert:output_type -> rune.vault.v1.InsertResponse
+	6,  // 10: rune.vault.v1.VaultService.Search:output_type -> rune.vault.v1.SearchResponse
+	11, // 11: rune.vault.v1.VaultService.GetPermissions:output_type -> rune.vault.v1.GetPermissionsResponse
+	8,  // [8:12] is the sub-list for method output_type
+	4,  // [4:8] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_vault_service_proto_init() }
@@ -492,7 +893,7 @@ func file_vault_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vault_service_proto_rawDesc), len(file_vault_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

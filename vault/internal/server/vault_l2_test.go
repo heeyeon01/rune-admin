@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
@@ -52,7 +53,7 @@ func TestVaultServiceL2(t *testing.T) {
 	store := tokens.NewStore()
 	store.LoadDefaultsWithDemoToken()
 	audit, _ := NewAuditLogger(AuditConfig{Mode: ""})
-	v := NewVault(cfg, store, eng, audit)
+	v := NewVault(cfg, store, groups.NewStore(), eng, audit)
 
 	// In-process gRPC server on a random port.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")

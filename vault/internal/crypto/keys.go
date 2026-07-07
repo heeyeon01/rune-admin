@@ -110,9 +110,15 @@ func (e *Engine) Dim() int { return e.keys.Dim() }
 
 // Insert encrypts vec (EncKey, RMP+MM) and appends it under a fresh opaque id,
 // which it returns. sealedMeta is stored verbatim in the manifest — the caller
-// is responsible for sealing it (agent_dek) beforehand.
-func (e *Engine) Insert(ctx context.Context, vec []float32, sealedMeta string) (string, error) {
-	return e.client.Insert(ctx, vec, sealedMeta)
+// is responsible for sealing it (agent_dek) beforehand. filterTags are the
+// opaque group tags (immutable group IDs, plan §6-D5) attached to the item;
+// runespace stores them without interpreting them.
+func (e *Engine) Insert(ctx context.Context, vec []float32, sealedMeta string, filterTags ...string) (string, error) {
+	var opts []runespace.InsertOption
+	if len(filterTags) > 0 {
+		opts = append(opts, runespace.WithFilterTags(filterTags...))
+	}
+	return e.client.Insert(ctx, vec, sealedMeta, opts...)
 }
 
 // SearchHit is one decrypted, ranked result. Metadata is the stored envelope
@@ -124,15 +130,47 @@ type SearchHit struct {
 }
 
 // Search runs the blind search (plaintext query → decrypted scores → ranked
-// hits with metadata resolved).
-func (e *Engine) Search(ctx context.Context, vec []float32, topK int) ([]SearchHit, error) {
-	matches, err := e.client.Search(ctx, vec, topK)
+// hits with metadata resolved). filterScope is the caller's recall scope (the
+// group tags they may see, plan §5); runespace folds out any item whose tags
+// do not intersect it. NOTE: an empty scope means "filtering off" by the
+// team-based-filter contract — a caller with no memberships is not narrowed to
+// public-only items at this layer (see gap note in the handler).
+func (e *Engine) Search(ctx context.Context, vec []float32, topK int, filterScope ...string) ([]SearchHit, error) {
+	var opts []runespace.SearchOption
+	if len(filterScope) > 0 {
+		opts = append(opts, runespace.WithFilterScope(filterScope...))
+	}
+	matches, err := e.client.Search(ctx, vec, topK, opts...)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]SearchHit, 0, len(matches))
 	for _, m := range matches {
 		out = append(out, SearchHit{ID: m.ID, Score: m.Score, Metadata: m.Metadata})
+	}
+	return out, nil
+}
+
+// TagStat is one per-tag summary from runespace (plan §6-D7): Total counts
+// items carrying the tag; Sole counts items for which it is the only tag —
+// the ones that would become invisible if the tag's group were deleted.
+type TagStat struct {
+	Tag   string
+	Total int64
+	Sole  int64
+}
+
+// GetTagStats asks runespace for per-tag item counts (manifest scan). It
+// backs the group-delete sole-tag guard; the vault is the sole caller
+// (plan §6-D7, §12-5 network-isolation premise).
+func (e *Engine) GetTagStats(ctx context.Context, tags []string) ([]TagStat, error) {
+	stats, err := e.client.GetTagStats(ctx, tags)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TagStat, len(stats))
+	for i, s := range stats {
+		out[i] = TagStat{Tag: s.Tag, Total: s.TotalItems, Sole: s.SoleTagItems}
 	}
 	return out, nil
 }

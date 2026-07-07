@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
@@ -46,7 +47,7 @@ func newTestVault(t *testing.T) *Vault {
 	store := tokens.NewStore()
 	store.LoadDefaultsWithDemoToken()
 	audit, _ := NewAuditLogger(AuditConfig{Mode: ""})
-	return NewVault(cfg, store, nil, audit)
+	return NewVault(cfg, store, groups.NewStore(), nil, audit)
 }
 
 func TestGetAgentManifestInvalidToken(t *testing.T) {
@@ -88,16 +89,18 @@ func TestSearchInvalidToken(t *testing.T) {
 
 func TestSearchTopKExceeded(t *testing.T) {
 	srv := NewVaultGRPC(newTestVault(t))
-	// Demo token has admin role with top_k=50; request 51 → rejected before engine.
+	// top_k is now capped by the group judge (plan §5), not the token role.
+	// The demo token user has no group membership → read cap (10); request 11
+	// → rejected before the engine is touched.
 	_, err := srv.Search(context.Background(), &pb.SearchRequest{
 		Token:  tokens.DemoToken,
 		Vector: []float32{0.1, 0.2},
-		TopK:   51,
+		TopK:   11,
 	})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("code = %v, want InvalidArgument", status.Code(err))
 	}
-	if !strings.Contains(err.Error(), "exceeds limit 50") {
-		t.Errorf("err = %v, want 'exceeds limit 50'", err)
+	if !strings.Contains(err.Error(), "exceeds limit 10") {
+		t.Errorf("err = %v, want 'exceeds limit 10'", err)
 	}
 }

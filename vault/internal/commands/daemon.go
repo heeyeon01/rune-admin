@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/server"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
@@ -51,6 +52,22 @@ func runDaemonStart(ctx context.Context) error {
 	}
 	defer store.Shutdown()
 
+	// Group RBAC store (plan §6-D2): same load-once + debounced-persist
+	// pattern as tokens. A cyclic tree fails startup on purpose.
+	groupStore := groups.NewStore()
+	groupStore.SetLimits(groups.Limits{
+		TopKRead:  cfg.Groups.TopKRead,
+		TopKWrite: cfg.Groups.TopKWrite,
+	})
+	// Organization admin(s) — the Owner identity that gates grant/revoke and
+	// the org-wide member-roles listing (plan §5, §6-D8).
+	groupStore.SetOrgAdmins(cfg.Groups.OrgAdmins...)
+	groupsPath, membershipsPath := cfg.GroupsFiles()
+	if err := groupStore.LoadFromFiles(groupsPath, membershipsPath); err != nil {
+		return fmt.Errorf("daemon: load groups: %w", err)
+	}
+	defer groupStore.Shutdown()
+
 	keyParams := crypto.KeysParams{
 		Root:  cfg.Keys.Path,
 		KeyID: "vault-key",
@@ -77,8 +94,11 @@ func runDaemonStart(ctx context.Context) error {
 	}
 	defer audit.Close()
 
-	v := server.NewVault(cfg, store, eng, audit)
+	v := server.NewVault(cfg, store, groupStore, eng, audit)
 	defer v.Close()
+	// Wire the group-delete sole-tag guard to the live engine (plan §6-D7).
+	// Absent this the guard stays fail-closed (refuses deletion).
+	v.UseEngineTagStats()
 
 	slog.Info("vault: starting daemon",
 		"pid", os.Getpid(),

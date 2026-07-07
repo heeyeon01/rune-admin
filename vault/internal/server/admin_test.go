@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
 
@@ -26,7 +27,7 @@ func newAdminTestVault(t *testing.T) *Vault {
 	store := tokens.NewStore()
 	store.LoadDefaultsWithDemoToken()
 	audit, _ := NewAuditLogger(AuditConfig{Mode: ""})
-	return NewVault(cfg, store, nil, audit)
+	return NewVault(cfg, store, groups.NewStore(), nil, audit)
 }
 
 func adminTestServer(t *testing.T) (*httptest.Server, *Vault) {

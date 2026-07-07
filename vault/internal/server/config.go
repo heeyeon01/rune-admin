@@ -31,6 +31,7 @@ type Config struct {
 	Keys     KeysConfig     `yaml:"keys"`
 	Envector EnvectorConfig `yaml:"envector"`
 	Tokens   TokensConfig   `yaml:"tokens"`
+	Groups   GroupsConfig   `yaml:"groups"`
 	Audit    AuditConfig    `yaml:"audit"`
 
 	// Source records where this Config was loaded from (resolved absolute
@@ -80,6 +81,37 @@ type TokensConfig struct {
 	TeamSecretFile string `yaml:"team_secret_file"`
 	RolesFile      string `yaml:"roles_file"`
 	TokensFile     string `yaml:"tokens_file"`
+}
+
+// GroupsConfig configures the group RBAC store. File paths default to
+// groups.yml / memberships.yml next to tokens_file (same directory
+// convention as the token store); top_k caps default to plan §5 values
+// (read=10, write and above=50).
+type GroupsConfig struct {
+	GroupsFile      string `yaml:"groups_file"`
+	MembershipsFile string `yaml:"memberships_file"`
+	TopKRead        int    `yaml:"topk_read"`
+	TopKWrite       int    `yaml:"topk_write"`
+	// OrgAdmins lists the organization admin (Owner) emails — the single
+	// org-wide identity that alone may grant/revoke and read the org-wide
+	// member-roles listing (plan §5, §6-D8). Semantically one; a list is
+	// accepted so the operator can rotate without editing code.
+	OrgAdmins []string `yaml:"org_admins"`
+}
+
+// GroupsFiles resolves the group store paths, applying the
+// same-directory-as-tokens default.
+func (c *Config) GroupsFiles() (groupsPath, membershipsPath string) {
+	dir := filepath.Dir(c.Tokens.TokensFile)
+	groupsPath = c.Groups.GroupsFile
+	if groupsPath == "" {
+		groupsPath = filepath.Join(dir, "groups.yml")
+	}
+	membershipsPath = c.Groups.MembershipsFile
+	if membershipsPath == "" {
+		membershipsPath = filepath.Join(dir, "memberships.yml")
+	}
+	return groupsPath, membershipsPath
 }
 
 // AuditConfig.Mode is one of: "", "file", "stdout", "file+stdout".

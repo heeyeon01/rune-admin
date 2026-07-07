@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
@@ -24,17 +26,24 @@ const MaxMessageSize = 256 * 1024 * 1024
 type Vault struct {
 	cfg    *Config
 	tokens *tokens.Store
+	groups *groups.Store
 	engine *crypto.Engine
 	audit  *AuditLogger
+
+	// tagStats backs the group-delete sole-tag guard (plan §6-D7).
+	// nil until M2b wires the runespace GetTagStats call — the guard is
+	// fail-closed, so deletion of ever-captured-into groups stays refused.
+	tagStats groups.TagStatsProvider
 
 	bundleParams crypto.KeysParams
 }
 
 // NewVault wires all subsystems together. Caller is responsible for Close.
-func NewVault(cfg *Config, tokenStore *tokens.Store, engine *crypto.Engine, audit *AuditLogger) *Vault {
+func NewVault(cfg *Config, tokenStore *tokens.Store, groupStore *groups.Store, engine *crypto.Engine, audit *AuditLogger) *Vault {
 	return &Vault{
 		cfg:    cfg,
 		tokens: tokenStore,
+		groups: groupStore,
 		engine: engine,
 		audit:  audit,
 		bundleParams: crypto.KeysParams{
@@ -49,6 +58,41 @@ func defaultKeyID(_ *Config) string { return "vault-key" }
 
 // Tokens exposes the token store for the admin UDS server.
 func (v *Vault) Tokens() *tokens.Store { return v.tokens }
+
+// Groups exposes the group RBAC store (tree + memberships + judge).
+func (v *Vault) Groups() *groups.Store { return v.groups }
+
+// SetTagStats injects the runespace-backed tag statistics provider used
+// by the group-delete guard. M2b calls this with the engine adapter.
+func (v *Vault) SetTagStats(p groups.TagStatsProvider) { v.tagStats = p }
+
+// UseEngineTagStats wires the delete guard to the vault's runespace engine
+// (plan §6-D7). No-op if no engine is present, leaving the guard fail-closed.
+func (v *Vault) UseEngineTagStats() {
+	if v.engine != nil {
+		v.tagStats = engineTagStats{eng: v.engine}
+	}
+}
+
+// engineTagStats adapts crypto.Engine.GetTagStats to groups.TagStatsProvider.
+// The interface has no context, so it uses a background context — the call is
+// vault-internal and short (a manifest scan, plan §6-D7).
+type engineTagStats struct{ eng *crypto.Engine }
+
+func (a engineTagStats) GetTagStats(tags []string) (map[string]groups.TagStat, error) {
+	stats, err := a.eng.GetTagStats(context.Background(), tags)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]groups.TagStat, len(stats))
+	for _, s := range stats {
+		out[s.Tag] = groups.TagStat{Total: int(s.Total), Sole: int(s.Sole)}
+	}
+	return out, nil
+}
+
+// TagStats returns the current provider (nil = fail-closed delete guard).
+func (v *Vault) TagStats() groups.TagStatsProvider { return v.tagStats }
 
 // Config exposes the resolved config.
 func (v *Vault) Config() *Config { return v.cfg }
@@ -141,19 +185,29 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		s.emit(ctx, "insert", user, nil, resultCount, statusStr, errDetail, time.Since(start))
 	}()
 
-	username, role, err := s.v.tokens.Validate(req.GetToken())
+	// Validate still enforces identity + rate limit; the token role no longer
+	// gates capture — the group RBAC judge does (plan §6-D3 single judge).
+	username, _, err := s.v.tokens.Validate(req.GetToken())
 	if err != nil {
 		st, msg := mapTokenError(err)
 		statusStr, errDetail = errStatus(err)
 		return &pb.InsertResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := role.CheckScope("decrypt_scores"); err != nil {
+
+	// Capture write gate + tag selection in one judge call (plan §5, §6-D6):
+	// tags are the caller's DIRECT write groups (or the validated share_groups
+	// subset). Inherited descendants are never tagged, so a superior's memory
+	// stays out of a subordinate group's recall scope (§0 top priority).
+	tags, err := s.v.groups.CaptureTagSet(user, req.GetShareGroups())
+	if err != nil {
+		st := mapGroupsError(err)
 		statusStr = "denied"
 		ed := err.Error()
 		errDetail = &ed
-		return &pb.InsertResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+		return &pb.InsertResponse{Error: err.Error()}, status.Error(st, err.Error())
 	}
+
 	if s.v.engine == nil {
 		statusStr = "error"
 		msg := "runespace engine not available"
@@ -169,7 +223,7 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		return &pb.InsertResponse{Error: msg}, status.Error(codes.Internal, msg)
 	}
 
-	id, err := s.v.engine.Insert(ctx, req.GetVector(), sealed)
+	id, err := s.v.engine.Insert(ctx, req.GetVector(), sealed, tags...)
 	if err != nil {
 		statusStr = "error"
 		msg := err.Error()
@@ -196,23 +250,21 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		s.emit(ctx, "search", user, &topK, resultCount, statusStr, errDetail, time.Since(start))
 	}()
 
-	username, role, err := s.v.tokens.Validate(req.GetToken())
+	// Validate still enforces identity + rate limit; recall itself is open to
+	// any valid token (read is the lowest role). What the caller SEES is bounded
+	// by their recall scope, computed below (plan §6-D3 single judge).
+	username, _, err := s.v.tokens.Validate(req.GetToken())
 	if err != nil {
 		st, msg := mapTokenError(err)
 		statusStr, errDetail = errStatus(err)
 		return &pb.SearchResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := role.CheckScope("decrypt_scores"); err != nil {
+
+	// top_k cap migrated to the judge (plan §5: read=10, write and above=50).
+	if limit := s.v.groups.TopKLimit(user); int(topK) > limit {
 		statusStr = "denied"
-		ed := err.Error()
-		errDetail = &ed
-		return &pb.SearchResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
-	}
-	if int(topK) > role.TopK {
-		te := tokens.ErrTopKExceeded{Requested: int(topK), MaxTopK: role.TopK, RoleName: role.Name}
-		statusStr = "denied"
-		msg := te.Error()
+		msg := fmt.Sprintf("top_k %d exceeds limit %d for your role", topK, limit)
 		errDetail = &msg
 		return &pb.SearchResponse{Error: msg}, status.Error(codes.InvalidArgument, msg)
 	}
@@ -223,7 +275,14 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		return &pb.SearchResponse{Error: msg}, status.Error(codes.Internal, msg)
 	}
 
-	hits, err := s.v.engine.Search(ctx, req.GetVector(), int(topK))
+	// Recall scope = the caller's groups ∪ their recursive descendants,
+	// recomputed per request so a revoke takes effect immediately (plan §5).
+	// GAP: an empty scope (caller with no memberships) means "filtering off"
+	// by the team-based-filter contract — such a caller is not narrowed to
+	// public-only items. Closing that needs a filter-on/empty-scope mode in
+	// the mechanism (M3), not the vault surface.
+	scope := s.v.groups.RecallScope(user)
+	hits, err := s.v.engine.Search(ctx, req.GetVector(), int(topK), scope...)
 	if err != nil {
 		statusStr = "error"
 		msg := err.Error()
@@ -236,6 +295,96 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 	}
 	resultCount = len(out)
 	return &pb.SearchResponse{Hits: out}, nil
+}
+
+// ── GetPermissions (auth query — requirements 4, 8, 12) ───────────
+
+func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRequest) (*pb.GetPermissionsResponse, error) {
+	start := time.Now()
+	user := s.v.tokens.GetUsername(req.GetToken())
+	if user == "" {
+		user = "unknown"
+	}
+	resultCount := 0
+	statusStr := "success"
+	var errDetail *string
+	defer func() {
+		s.emit(ctx, "get_permissions", user, nil, resultCount, statusStr, errDetail, time.Since(start))
+	}()
+
+	username, _, err := s.v.tokens.Validate(req.GetToken())
+	if err != nil {
+		st, msg := mapTokenError(err)
+		statusStr, errDetail = errStatus(err)
+		return &pb.GetPermissionsResponse{Error: msg}, status.Error(st, msg)
+	}
+	user = username
+
+	view, err := s.v.groups.Permissions(user, req.GetRootGroup())
+	if err != nil {
+		st := mapGroupsError(err)
+		statusStr = "error"
+		if st == codes.NotFound || st == codes.InvalidArgument {
+			statusStr = "denied"
+		}
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(st, err.Error())
+	}
+
+	resp := &pb.GetPermissionsResponse{Me: user}
+	for _, m := range view.Memberships {
+		resp.Memberships = append(resp.Memberships, &pb.MembershipEntry{
+			GroupId: m.GroupID, GroupName: m.GroupName, Role: string(m.Role),
+		})
+	}
+	for _, n := range view.Tree {
+		resp.Tree = append(resp.Tree, &pb.TreeNode{
+			GroupId: n.GroupID, Name: n.Name, ParentId: n.ParentID,
+			Depth: int32(n.Depth), EffectiveRole: string(n.EffectiveRole),
+		})
+	}
+
+	// member_roles is the org-wide listing — organization admin only (plan
+	// §6-D8, D11): a non-admin request is denied with a reason, never a silent
+	// empty list.
+	if req.GetIncludeMemberRoles() {
+		if !s.v.groups.IsOrgAdmin(user) {
+			statusStr = "denied"
+			msg := fmt.Sprintf("permission denied: include_member_roles requires the organization admin (Owner); '%s' is not", user)
+			errDetail = &msg
+			return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
+		}
+		for _, mr := range s.v.groups.MemberRoles() {
+			resp.MemberRoles = append(resp.MemberRoles, &pb.MemberRole{
+				User: mr.User, GroupId: mr.GroupID, GroupName: mr.GroupName, Role: string(mr.Role),
+			})
+		}
+	}
+
+	resultCount = len(resp.Tree)
+	return resp, nil
+}
+
+// mapGroupsError maps a groups judge/store error to a gRPC status code
+// (plan D11: refusals carry a code + reason, never a silent empty result).
+func mapGroupsError(err error) codes.Code {
+	switch {
+	case errors.As(err, new(groups.ErrGroupNotFound)):
+		return codes.NotFound
+	case errors.As(err, new(groups.ErrNotAdmin)),
+		errors.As(err, new(groups.ErrNoWriteGroup)),
+		errors.As(err, new(groups.ErrNotDirectMember)),
+		errors.As(err, new(groups.ErrInsufficientRole)):
+		return codes.PermissionDenied
+	case errors.As(err, new(groups.ErrHasChildren)),
+		errors.As(err, new(groups.ErrHasMembers)),
+		errors.As(err, new(groups.ErrSoleTagRecords)),
+		errors.As(err, new(groups.ErrTagStatsUnavailable)):
+		return codes.FailedPrecondition
+	default:
+		return codes.Internal
+	}
 }
 
 // sealMeta AES-seals plaintext metadata under the caller's per-agent DEK and
