@@ -7,15 +7,21 @@
 package members
 
 // Member is one human identity. ID is an immutable UUIDv4 assigned at
-// registration; Email is the mutable-but-unique person key (same rule the
-// groups/tokens stores use for their user key); Status tracks the invite
+// registration; Email is the immutable, unique person key, fixed at Add() time
+// (the groups/tokens stores key their user records off the same address, so it
+// cannot be changed on the member row alone); Status tracks the invite
 // lifecycle.
 type Member struct {
 	ID          string `yaml:"id" json:"id"`                     // immutable UUIDv4
-	Email       string `yaml:"email" json:"email"`               // unique, mutable
+	Email       string `yaml:"email" json:"email"`               // unique, immutable (set at Add)
 	DisplayName string `yaml:"display_name" json:"display_name"` // free text
 	Status      string `yaml:"status" json:"status"`             // registered|invited|active|disabled
-	CreatedAt   string `yaml:"created_at" json:"created_at"`     // RFC3339 UTC
+	// DisabledFrom is the status the member held when it was disabled; empty
+	// unless Status is "disabled" (and empty on legacy rows disabled before
+	// this field existed). Restore may only return the member to exactly this
+	// status, so a disable/restore round-trip can never advance the lifecycle.
+	DisabledFrom string `yaml:"disabled_from,omitempty" json:"disabled_from,omitempty"`
+	CreatedAt    string `yaml:"created_at" json:"created_at"` // RFC3339 UTC
 }
 
 // Member status enum and lifecycle: registered → invited → active.
@@ -23,8 +29,15 @@ type Member struct {
 // register+grant flow) granted a group role, but with no invite envelope
 // issued yet. Issuing the invite envelope advances it to "invited"
 // (MarkInvited); accepting that invite advances it to "active" (Activate).
-// "disabled" is a soft delete that keeps the row (and its email reservation)
-// but bars access. Seat counting starts at "invited" (design-decisions §8.3).
+// "disabled" is a soft delete that keeps the row (and its email reservation).
+// Disabling cuts access by revoking the member's token immediately, and the
+// dataplane additionally denies any token that resolves to a disabled member;
+// group grants are KEPT so a restore preserves memberships. Restore returns
+// the member to the exact status it was disabled from (DisabledFrom), never
+// further along the lifecycle, and does NOT restore tokens — the disable
+// revoked them, so after restoring a previously-active member the admin
+// issues a fresh token via the CLI (rotate/issue). Seat counting starts at
+// "invited" (design-decisions §8.3).
 const (
 	StatusRegistered = "registered"
 	StatusInvited    = "invited"
@@ -43,20 +56,35 @@ func validStatus(s string) bool {
 }
 
 // allowedStatusTransition encodes the Update status rules: any state may be
-// soft-deleted (→disabled); a disabled member may be restored (→active); a
+// soft-deleted (→disabled); a disabled member may only be RESTORED to the
+// status it was disabled from (m.DisabledFrom — restore-to-prior-status); a
 // no-op (from==to) is allowed. The forward lifecycle hops are deliberately NOT
 // allowed here: registered→invited is owned by MarkInvited (the invite-issue
 // hook) and invited→active by Activate (the invite-accept hook), so a PATCH
-// cannot silently advance a member who was never invited or never accepted.
-func allowedStatusTransition(from, to string) bool {
+// can neither silently advance a member who was never invited or never
+// accepted, nor launder that advancement through a disable/restore round-trip
+// (registered→disabled→active is rejected; invited→active is Activate
+// business only).
+func (m *Member) allowedStatusTransition(to string) bool {
 	switch {
-	case from == to:
+	case m.Status == to:
 		return true
 	case to == StatusDisabled:
 		return true
-	case from == StatusDisabled && to == StatusActive:
-		return true
+	case m.Status == StatusDisabled:
+		return to == m.restoreStatus()
 	default:
 		return false
 	}
+}
+
+// restoreStatus is the only status a disabled member may be restored to: the
+// one it held when disabled. Legacy rows disabled before DisabledFrom existed
+// carry an empty marker and restore to "registered" — the lifecycle entry
+// state — so a restore can never grant more than a fresh registration.
+func (m *Member) restoreStatus() string {
+	if m.DisabledFrom == "" {
+		return StatusRegistered
+	}
+	return m.DisabledFrom
 }

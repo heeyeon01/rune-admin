@@ -135,6 +135,21 @@ func (s *Store) Get(id string) (*Member, error) {
 	return &out, nil
 }
 
+// StatusByEmail returns the status of the member whose email (the unique
+// person key) matches, with ok=false when no registry row exists for it —
+// e.g. the owner or a CLI-issued service token whose user is not a member.
+// It is the narrow lookup the dataplane member-status gate uses on every
+// token-validated request, hence a bare RLock read and no copy-out.
+func (s *Store) StatusByEmail(email string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.byEmail[email]
+	if !ok {
+		return "", false
+	}
+	return m.Status, true
+}
+
 // GetByEmail returns a copy of the member with the given email.
 func (s *Store) GetByEmail(email string) (*Member, error) {
 	s.mu.RLock()
@@ -164,16 +179,13 @@ func (s *Store) List() []Member {
 	return out
 }
 
-// Update applies a partial (PATCH) change. A nil pointer leaves that field
-// untouched. All preconditions (email format + uniqueness, status enum +
-// transition) are checked before any mutation, so a rejected field leaves
-// the record fully unchanged.
-func (s *Store) Update(id string, email, displayName, status *string) (*Member, error) {
-	if email != nil {
-		if err := validateMemberEmail(*email); err != nil {
-			return nil, ErrInvalidEmail{Email: *email}
-		}
-	}
+// Update applies a partial (PATCH) change to a member's mutable attributes. A
+// nil pointer leaves that field untouched. Email is NOT among the updatable
+// fields — it is fixed at Add() time, because tokens and group memberships are
+// keyed by it, so there is deliberately no way to express an email change here.
+// All preconditions (status enum + transition) are checked before any mutation,
+// so a rejected field leaves the record fully unchanged.
+func (s *Store) Update(id string, displayName, status *string) (*Member, error) {
 	if status != nil && !validStatus(*status) {
 		return nil, ErrInvalidStatus{Status: *status}
 	}
@@ -183,27 +195,25 @@ func (s *Store) Update(id string, email, displayName, status *string) (*Member, 
 		s.mu.Unlock()
 		return nil, ErrMemberNotFound{Ref: id}
 	}
-	// Pre-validate the email uniqueness and status transition before mutating.
-	if email != nil && *email != m.Email {
-		if other, dup := s.byEmail[*email]; dup && other.ID != m.ID {
-			s.mu.Unlock()
-			return nil, ErrDuplicateEmail{Email: *email}
-		}
-	}
-	if status != nil && !allowedStatusTransition(m.Status, *status) {
+	// Pre-validate the status transition before mutating.
+	if status != nil && !m.allowedStatusTransition(*status) {
 		s.mu.Unlock()
 		return nil, ErrInvalidStatus{Status: *status}
 	}
 	// All checks passed — apply.
-	if email != nil && *email != m.Email {
-		delete(s.byEmail, m.Email)
-		m.Email = *email
-		s.byEmail[*email] = m
-	}
 	if displayName != nil {
 		m.DisplayName = *displayName
 	}
-	if status != nil {
+	if status != nil && *status != m.Status {
+		// Restore-to-prior-status bookkeeping: entering disabled records the
+		// prior status; leaving it (only reachable toward that recorded
+		// status) clears the marker. A disabled→disabled no-op is excluded
+		// above so it cannot overwrite the marker with "disabled".
+		if *status == StatusDisabled {
+			m.DisabledFrom = m.Status
+		} else {
+			m.DisabledFrom = ""
+		}
 		m.Status = *status
 	}
 	out := *m

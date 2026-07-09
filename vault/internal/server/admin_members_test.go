@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -132,6 +133,23 @@ func TestAdminPatchMembers(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&m)
 	if m["display_name"] != "Renamed" || m["email"] != "patch@corp.com" {
 		t.Errorf("patched member = %+v", m)
+	}
+
+	// Status update still works: disabling a registered member lands 200.
+	respS := patchMember(t, ts, id, `{"status":"disabled","actor":"heeyeon"}`)
+	defer respS.Body.Close()
+	if respS.StatusCode != http.StatusOK {
+		t.Fatalf("status patch = %d, want 200", respS.StatusCode)
+	}
+	if status, _ := memberStatusByEmail(t, ts, "patch@corp.com"); status != "disabled" {
+		t.Errorf("status after PATCH = %q, want disabled", status)
+	}
+
+	// A body with none of the updatable fields → 400.
+	respN := patchMember(t, ts, id, `{"actor":"heeyeon"}`)
+	defer respN.Body.Close()
+	if respN.StatusCode != http.StatusBadRequest {
+		t.Errorf("no-field patch = %d, want 400", respN.StatusCode)
 	}
 
 	// Non-existent id → 404.
@@ -352,6 +370,152 @@ func TestAdminInviteAdvancesMemberToInvited(t *testing.T) {
 	// Issuing the envelope advanced the member registered→invited.
 	if status, _ := memberStatusByEmail(t, ts, "adv@corp.com"); status != "invited" {
 		t.Errorf("post-invite status = %q, want invited", status)
+	}
+}
+
+// newFileTokensVault builds a vault whose tokens store persists to real files
+// (both start absent; LoadFromFiles seeds the default roles), so tests can
+// assert what is durable on disk at the exact moment a handler returns.
+func newFileTokensVault(t *testing.T) (*Vault, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	rolesPath := filepath.Join(dir, "roles.yml")
+	tokensPath := filepath.Join(dir, "tokens.yml")
+	store := tokens.NewStore()
+	if err := store.LoadFromFiles(rolesPath, tokensPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Shutdown)
+	cfg := &Config{
+		Tokens: TokensConfig{TeamSecret: "test-secret"},
+		Keys:   KeysConfig{Path: t.TempDir(), EmbeddingDim: 1024},
+	}
+	audit, _ := NewAuditLogger(AuditConfig{Mode: ""})
+	return NewVault(cfg, store, groups.NewStore(), nil, audit), rolesPath, tokensPath
+}
+
+// patchMember PATCHes /members/{id} with the given JSON body.
+func patchMember(t *testing.T, ts *httptest.Server, id, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest("PATCH", ts.URL+"/members/"+id, bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// TestAdminPatchDisableRevokesTokenDurably: disabling a member must cut
+// access, not just relabel the row — the member's token stops validating the
+// moment the PATCH returns, and the revocation is already on disk (not
+// sitting on the 100ms persist debounce, where a crash would resurrect it).
+func TestAdminPatchDisableRevokesTokenDurably(t *testing.T) {
+	v, rolesPath, tokensPath := newFileTokensVault(t)
+	ts, _ := memberAdminServer(t, v)
+	id := createMember(t, ts, "dis@corp.com")
+
+	tok, err := v.Tokens().AddToken("dis@corp.com", "member", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Tokens().Flush() // make the token durable BEFORE the disable
+	if _, _, err := v.Tokens().Validate(tok.Token); err != nil {
+		t.Fatalf("sanity: fresh token should validate: %v", err)
+	}
+
+	resp := patchMember(t, ts, id, `{"status":"disabled","actor":"heeyeon"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable status = %d, want 200", resp.StatusCode)
+	}
+
+	// In memory: the evt_ credential no longer authenticates.
+	if _, _, err := v.Tokens().Validate(tok.Token); !errors.As(err, new(tokens.ErrTokenNotFound)) {
+		t.Errorf("disabled member token still validates: %v", err)
+	}
+	// On disk: a store reloaded from the same files refuses it too.
+	s2 := tokens.NewStore()
+	if err := s2.LoadFromFiles(rolesPath, tokensPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s2.Validate(tok.Token); err == nil {
+		t.Error("revocation not durable when PATCH returned (a crash would resurrect the token)")
+	}
+}
+
+// TestAdminPatchEmailIsImmutable: email is the person's join key across three
+// ledgers (member registry, tokens, group memberships), so a PATCH carrying an
+// "email" key is rejected outright with 400 and the member row is left exactly
+// as it was — renaming a person is not a supported operation on this model.
+func TestAdminPatchEmailIsImmutable(t *testing.T) {
+	v := newAdminTestVault(t)
+	ts, _ := memberAdminServer(t, v)
+	id := createMember(t, ts, "immutable@corp.com")
+
+	// Even email-alongside-a-legit-field is rejected: the field is not
+	// updatable, so its mere presence fails the whole request.
+	resp := patchMember(t, ts, id, `{"email":"renamed@corp.com","display_name":"Nope","actor":"heeyeon"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("patch with email status = %d, want 400", resp.StatusCode)
+	}
+	// The row is untouched on reload: the address and the display name both
+	// stand, proving the rejected PATCH wrote nothing.
+	for _, m := range getMembers(t, ts) {
+		if m["id"] != id {
+			continue
+		}
+		if m["email"] != "immutable@corp.com" {
+			t.Errorf("email changed by a rejected PATCH: %v", m["email"])
+		}
+		if m["display_name"] != "X" {
+			t.Errorf("display_name changed by a rejected PATCH: %v", m["display_name"])
+		}
+	}
+	// The would-be new address never became a member.
+	if _, ok := memberStatusByEmail(t, ts, "renamed@corp.com"); ok {
+		t.Error("rejected rename leaked a member row for renamed@corp.com")
+	}
+}
+
+// TestAdminInviteTokenDurableBeforeBundleReturns guards the invite-time
+// durability invariant: a returned bundle implies the wrapped token is
+// durable. The envelope is persist-before-return in the invites store; the
+// token must not lag behind on the tokens store's 100ms debounce, or a crash
+// right here would leave an envelope wrapping a token that no longer exists.
+func TestAdminInviteTokenDurableBeforeBundleReturns(t *testing.T) {
+	v, rolesPath, tokensPath := newFileTokensVault(t)
+	ts, _ := memberAdminServer(t, v)
+	id := createMember(t, ts, "durable@corp.com")
+
+	resp, err := http.Post(ts.URL+"/members/"+id+"/invite", "application/json",
+		bytes.NewReader([]byte(`{"role":"member","actor":"heeyeon"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("invite status = %d, want 201", resp.StatusCode)
+	}
+
+	// Read the tokens persistence exactly as disk stands when the bundle
+	// escaped — no Flush/Shutdown here.
+	s2 := tokens.NewStore()
+	if err := s2.LoadFromFiles(rolesPath, tokensPath); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tk := range s2.ListTokens() {
+		if tk.User == "durable@corp.com" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("bundle returned but the wrapped token is not on disk (a crash here orphans the envelope)")
 	}
 }
 

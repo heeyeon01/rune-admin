@@ -327,6 +327,12 @@ func (s *Store) isExpiredLocked(inv *Invite) bool {
 // not fire — writeSnapshot writes current in-memory state, so a redundant
 // flush is harmless, whereas a skipped one could resurrect a revoked invite
 // as pending (with its live token) after a restart.
+//
+// Shutdown's own flush runs synchronously in this goroutine before Wait, so
+// it needs no persistWG registration. Every OTHER writer registers with
+// beginPersist BEFORE Wait can start (persistClosed is set under the same
+// persistMu), so after Wait returns no persist is running or can start:
+// nothing writes after Shutdown returns.
 func (s *Store) Shutdown() {
 	s.persistMu.Lock()
 	if s.persistTimer != nil {
@@ -341,21 +347,40 @@ func (s *Store) Shutdown() {
 	s.persistWG.Wait()
 }
 
+// beginPersist checks persistClosed and registers one persist with persistWG,
+// reporting whether the caller may write. The caller MUST hold persistMu, and
+// on true MUST call s.persistWG.Done() when its write finishes. The check and
+// the Add being ONE step under persistMu is the point: Shutdown sets
+// persistClosed under the same mutex before it calls persistWG.Wait, so a
+// writer either registers strictly before Wait starts (and Wait blocks until
+// its Done) or observes closed and never writes. A closed-check followed by
+// an Add outside the mutex is the WaitGroup misuse this replaces — the Add
+// (from the debounce-timer goroutine) could race a Wait that had already seen
+// a zero counter: the "final" flush was not final, and -race can abort.
+func (s *Store) beginPersist() bool {
+	if s.persistClosed {
+		return false
+	}
+	s.persistWG.Add(1)
+	return true
+}
+
 // Flush forces any pending debounced persist to run synchronously.
 func (s *Store) Flush() {
 	s.persistMu.Lock()
-	pending := false
+	writing := false
 	if s.persistTimer != nil {
-		if s.persistTimer.Stop() {
-			pending = true
+		if s.persistTimer.Stop() && s.beginPersist() {
+			writing = true
 		}
 		s.persistTimer = nil
 	}
 	s.persistMu.Unlock()
-	if pending {
+	if writing {
 		if err := s.writeSnapshot(); err != nil {
 			fmt.Fprintf(os.Stderr, "invites: flush failed: %v\n", err)
 		}
+		s.persistWG.Done()
 	}
 	s.persistWG.Wait()
 }
@@ -372,11 +397,12 @@ func (s *Store) schedulePersist() {
 	s.persistTimer = time.AfterFunc(persistDebounce, func() {
 		s.persistMu.Lock()
 		s.persistTimer = nil
-		closed := s.persistClosed
+		ok := s.beginPersist() // atomic closed-check + WG register (see beginPersist)
 		s.persistMu.Unlock()
-		if closed {
+		if !ok {
 			return
 		}
+		defer s.persistWG.Done()
 		if err := s.writeSnapshot(); err != nil {
 			fmt.Fprintf(os.Stderr, "invites: persist failed: %v\n", err)
 		}
@@ -393,11 +419,12 @@ func (s *Store) persistNow() error {
 		s.persistTimer.Stop()
 		s.persistTimer = nil
 	}
-	closed := s.persistClosed
+	ok := s.beginPersist()
 	s.persistMu.Unlock()
-	if closed {
+	if !ok {
 		return nil
 	}
+	defer s.persistWG.Done()
 	return s.writeSnapshot()
 }
 
@@ -409,11 +436,12 @@ func (s *Store) persistNow() error {
 // state, so disk always lands on the most-consumed snapshot — a slow older
 // write can no longer overtake a newer one and revert a consumed invite to
 // pending, which would let its live token be re-issued after a restart.
-// Registered with persistWG so Shutdown/Flush can wait.
+// persistWG registration is the CALLER's job (beginPersist/Done around the
+// call) — an Add here would run on the debounce-timer goroutine after the
+// closed-check, where it can race Shutdown's Wait (WaitGroup misuse).
+// Shutdown's own final flush calls this unregistered, synchronously, before
+// its Wait.
 func (s *Store) writeSnapshot() error {
-	s.persistWG.Add(1)
-	defer s.persistWG.Done()
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 

@@ -58,12 +58,12 @@ func TestAddDuplicateEmailRejected(t *testing.T) {
 func TestAddInvalidEmailRejected(t *testing.T) {
 	s := NewStore()
 	bad := []string{
-		"plainname",   // no '@'
-		"a@b@corp.com", // two '@'
+		"plainname",       // no '@'
+		"a@b@corp.com",    // two '@'
 		"al ice@corp.com", // whitespace
-		"@corp.com",   // empty local part
-		"alice@",      // empty domain
-		"",            // empty
+		"@corp.com",       // empty local part
+		"alice@",          // empty domain
+		"",                // empty
 	}
 	for _, e := range bad {
 		if _, err := s.Add(e, "x"); !errors.As(err, new(ErrInvalidEmail)) {
@@ -72,39 +72,40 @@ func TestAddInvalidEmailRejected(t *testing.T) {
 	}
 }
 
-func TestUpdateEmailMovesIndexAndFreesOldAddress(t *testing.T) {
+// TestEmailIsFixedAtAddOnly locks in that email is set exactly once, at Add():
+// Update has no email parameter (compile-level: no caller can express a rename)
+// and touching the other fields never moves the address or its index.
+func TestEmailIsFixedAtAddOnly(t *testing.T) {
 	s := NewStore()
-	m, _ := s.Add("old@corp.com", "C")
-	updated, err := s.Update(m.ID, strptr("new@corp.com"), nil, nil)
+	m, _ := s.Add("only@corp.com", "C")
+	// Update the mutable fields; the email must be carried through untouched.
+	updated, err := s.Update(m.ID, strptr("Renamed"), strptr(StatusDisabled))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated.ID != m.ID {
 		t.Errorf("Update changed ID: %s -> %s", m.ID, updated.ID)
 	}
-	if updated.Email != "new@corp.com" {
-		t.Errorf("email = %q, want new@corp.com", updated.Email)
+	if updated.Email != "only@corp.com" {
+		t.Errorf("email changed by Update: %q, want only@corp.com", updated.Email)
 	}
-	if _, err := s.GetByEmail("old@corp.com"); !errors.As(err, new(ErrMemberNotFound)) {
-		t.Errorf("old email still resolves: %v", err)
+	if updated.DisplayName != "Renamed" {
+		t.Errorf("display_name = %q, want Renamed", updated.DisplayName)
 	}
-	if got, err := s.GetByEmail("new@corp.com"); err != nil || got.ID != m.ID {
-		t.Errorf("new email resolve = (%+v, %v)", got, err)
+	// The address still resolves to the same row and stays reserved: a second
+	// member cannot claim it.
+	if got, err := s.GetByEmail("only@corp.com"); err != nil || got.ID != m.ID {
+		t.Errorf("GetByEmail = (%+v, %v)", got, err)
 	}
-	// The freed old address may be reused by a new member.
-	if _, err := s.Add("old@corp.com", "D"); err != nil {
-		t.Errorf("reusing freed email failed: %v", err)
-	}
-	// Updating onto an address held by another member is a conflict.
-	if _, err := s.Update(m.ID, strptr("old@corp.com"), nil, nil); !errors.As(err, new(ErrDuplicateEmail)) {
-		t.Errorf("update onto taken email = %v, want ErrDuplicateEmail", err)
+	if _, err := s.Add("only@corp.com", "D"); !errors.As(err, new(ErrDuplicateEmail)) {
+		t.Errorf("re-add of in-use email = %v, want ErrDuplicateEmail", err)
 	}
 }
 
 func TestUpdateStatusDisabledIsSoftDelete(t *testing.T) {
 	s := NewStore()
 	m, _ := s.Add("e@corp.com", "E")
-	if _, err := s.Update(m.ID, nil, nil, strptr(StatusDisabled)); err != nil {
+	if _, err := s.Update(m.ID, nil, strptr(StatusDisabled)); err != nil {
 		t.Fatal(err)
 	}
 	// Row is retained: Get still returns it, with the disabled status.
@@ -119,9 +120,14 @@ func TestUpdateStatusDisabledIsSoftDelete(t *testing.T) {
 	if len(list) != 1 || list[0].Status != StatusDisabled {
 		t.Errorf("List = %+v, want one disabled member", list)
 	}
-	// Restore is allowed (disabled -> active).
-	if _, err := s.Update(m.ID, nil, nil, strptr(StatusActive)); err != nil {
-		t.Errorf("restore disabled->active failed: %v", err)
+	// Restore returns to the PRIOR status only (restore-to-prior-status): this
+	// member was registered when disabled, so active — a seat-counted label
+	// owned by Activate — is rejected, and registered is allowed.
+	if _, err := s.Update(m.ID, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
+		t.Errorf("restore registered->disabled->active = %v, want ErrInvalidStatus", err)
+	}
+	if _, err := s.Update(m.ID, nil, strptr(StatusRegistered)); err != nil {
+		t.Errorf("restore disabled->registered failed: %v", err)
 	}
 }
 
@@ -129,12 +135,12 @@ func TestUpdateInvalidStatusRejected(t *testing.T) {
 	s := NewStore()
 	m, _ := s.Add("f@corp.com", "F")
 	// Unknown enum value.
-	if _, err := s.Update(m.ID, nil, nil, strptr("bogus")); !errors.As(err, new(ErrInvalidStatus)) {
+	if _, err := s.Update(m.ID, nil, strptr("bogus")); !errors.As(err, new(ErrInvalidStatus)) {
 		t.Errorf("bogus status = %v, want ErrInvalidStatus", err)
 	}
 	// Forward lifecycle hops are not reachable via Update (PATCH): a fresh
 	// member is "registered", and registered->active is not allowed here.
-	if _, err := s.Update(m.ID, nil, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
+	if _, err := s.Update(m.ID, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
 		t.Errorf("registered->active via Update = %v, want ErrInvalidStatus", err)
 	}
 	// MarkInvited performs registered->invited.
@@ -142,7 +148,7 @@ func TestUpdateInvalidStatusRejected(t *testing.T) {
 		t.Errorf("MarkInvited = %v", err)
 	}
 	// invited->active is still not reachable via Update — it is owned by Activate.
-	if _, err := s.Update(m.ID, nil, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
+	if _, err := s.Update(m.ID, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
 		t.Errorf("invited->active via Update = %v, want ErrInvalidStatus", err)
 	}
 	// Activate performs the invited->active transition.
@@ -211,7 +217,7 @@ func TestPersistAndReloadRoundtrip(t *testing.T) {
 	}
 	m1, _ := s.Add("g@corp.com", "G")
 	m2, _ := s.Add("h@corp.com", "H")
-	if _, err := s.Update(m2.ID, nil, nil, strptr(StatusDisabled)); err != nil {
+	if _, err := s.Update(m2.ID, nil, strptr(StatusDisabled)); err != nil {
 		t.Fatal(err)
 	}
 	s.Flush()

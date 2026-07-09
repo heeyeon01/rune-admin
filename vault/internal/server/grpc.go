@@ -13,6 +13,7 @@ import (
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
@@ -26,6 +27,14 @@ const MaxMessageSize = 256 * 1024 * 1024
 // empty-tag (public) records. This closes the fail-OPEN gap where an empty scope
 // would be read as "filtering off" and leak the whole org for decryption (Search).
 const publicOnlyScopeSentinel = "__rune_no_access__"
+
+// memberDirectory is the narrow member-registry surface the dataplane
+// member-status gate needs: status lookup by the token's user key (email).
+// *members.Store satisfies it; the local interface keeps the hook optional
+// and injectable for tests.
+type memberDirectory interface {
+	StatusByEmail(email string) (string, bool)
+}
 
 // Vault is the runtime container shared by all RPC handlers and the admin UDS
 // server. It owns the token store, the runespace engine (all FHE keys + the
@@ -41,6 +50,11 @@ type Vault struct {
 	// nil until M2b wires the runespace GetTagStats call — the guard is
 	// fail-closed, so deletion of ever-captured-into groups stays refused.
 	tagStats groups.TagStatsProvider
+
+	// memberDir backs the dataplane member-status gate (member disable H1).
+	// nil = no gate: tests and deployments without the member subsystem keep
+	// today's behavior. The daemon wires it via SetMemberDirectory.
+	memberDir memberDirectory
 
 	bundleParams crypto.KeysParams
 }
@@ -78,6 +92,28 @@ func (v *Vault) Groups() *groups.Store { return v.groups }
 // SetTagStats injects the runespace-backed tag statistics provider used
 // by the group-delete guard. M2b calls this with the engine adapter.
 func (v *Vault) SetTagStats(p groups.TagStatsProvider) { v.tagStats = p }
+
+// SetMemberDirectory injects the member registry into the dataplane
+// member-status gate. The daemon calls this with its *members.Store; left
+// nil, no gate runs (there is no member registry to consult).
+func (v *Vault) SetMemberDirectory(d memberDirectory) { v.memberDir = d }
+
+// checkMemberAccess is the dataplane member-status gate: a token whose user
+// resolves to a DISABLED member-registry row is denied. Disabling a member
+// already revokes their token on the admin surface; this gate is defense in
+// depth — it also cuts tokens that bypassed that path (e.g. issued
+// out-of-band via the CLI for a disabled member). A user with no registry
+// row (the owner, CLI service tokens) passes: the registry governs members
+// only. Callers wrap the returned message in codes.PermissionDenied.
+func (v *Vault) checkMemberAccess(user string) error {
+	if v.memberDir == nil {
+		return nil
+	}
+	if st, ok := v.memberDir.StatusByEmail(user); ok && st == members.StatusDisabled {
+		return fmt.Errorf("permission denied: member '%s' is disabled", user)
+	}
+	return nil
+}
 
 // UseEngineTagStats wires the delete guard to the vault's runespace engine
 // (plan §6-D7). No-op if no engine is present, leaving the guard fail-closed.
@@ -157,6 +193,12 @@ func (s *VaultGRPC) GetAgentManifest(ctx context.Context, req *pb.GetAgentManife
 		return &pb.GetAgentManifestResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
+	if err := s.v.checkMemberAccess(username); err != nil {
+		statusStr = "denied"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.GetAgentManifestResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+	}
 	if err := role.CheckScope("get_public_key"); err != nil {
 		statusStr = "denied"
 		ed := err.Error()
@@ -207,6 +249,12 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		return &pb.InsertResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
+	if err := s.v.checkMemberAccess(username); err != nil {
+		statusStr = "denied"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.InsertResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+	}
 
 	// Capture write gate + tag selection in one judge call (plan §5, §6-D6):
 	// tags are the caller's DIRECT write groups (or the validated share_groups
@@ -273,6 +321,12 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		return &pb.SearchResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
+	if err := s.v.checkMemberAccess(username); err != nil {
+		statusStr = "denied"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.SearchResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+	}
 
 	// top_k cap migrated to the judge (plan §5: read=10, write and above=50).
 	if limit := s.v.groups.TopKLimit(user); int(topK) > limit {
@@ -338,6 +392,12 @@ func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRe
 		return &pb.GetPermissionsResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
+	if err := s.v.checkMemberAccess(username); err != nil {
+		statusStr = "denied"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+	}
 
 	view, err := s.v.groups.Permissions(user, req.GetRootGroup())
 	if err != nil {

@@ -122,6 +122,10 @@ func runDaemonStart(ctx context.Context) error {
 	// Wire the group-delete sole-tag guard to the live engine (plan §6-D7).
 	// Absent this the guard stays fail-closed (refuses deletion).
 	v.UseEngineTagStats()
+	// Wire the dataplane member-status gate to the member registry: a token
+	// whose user is a DISABLED member is denied on the gRPC surface even if
+	// the token itself still validates (defense in depth for member disable).
+	v.SetMemberDirectory(memberStore)
 
 	slog.Info("vault: starting daemon",
 		"pid", os.Getpid(),

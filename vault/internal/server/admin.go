@@ -37,10 +37,11 @@ func AdminFromConfig(ctx context.Context, v *Vault) (func(context.Context) error
 }
 
 // NewMemberAdminFactory returns an AdminFactory that additionally serves the
-// member/invite routes, closing over the two stores + mailer. Threading the
-// subsystem through the factory (rather than storing it on Vault) keeps
-// grpc.go — where the Vault struct lives and an in-flight QA fix sits —
-// untouched by this branch.
+// member/invite routes, closing over the two stores + mailer. The subsystem
+// is threaded through the factory (rather than stored on Vault) so the admin
+// wiring stays separable; the Vault itself carries only the narrow
+// member-directory hook the dataplane member-status gate needs
+// (SetMemberDirectory, wired by the daemon).
 func NewMemberAdminFactory(m *members.Store, i *invites.Store, mailer Mailer, conn InviteConnInfo, ttl time.Duration) AdminFactory {
 	ms := &memberSubsystem{members: m, invites: i, mailer: mailer, conn: conn, ttl: ttl}
 	return func(ctx context.Context, v *Vault) (func(context.Context) error, error) {

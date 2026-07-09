@@ -105,9 +105,14 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		email, err := optStringField(raw, "email")
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		// Email is immutable: it is the person's join key, and tokens and group
+		// memberships are keyed by it, so a rename would have to move three
+		// independent ledgers in lockstep — and a display-attribute edit must
+		// never be able to write to the authorization ledger. Renaming a person
+		// is simply not supported. Reject the field outright rather than
+		// special-casing "same value": the contract is "email is not updatable".
+		if _, ok := raw["email"]; ok {
+			writeError(w, http.StatusBadRequest, "email is immutable: tokens and group memberships are keyed by it, so a member cannot be renamed")
 			return
 		}
 		displayName, err := optStringField(raw, "display_name")
@@ -120,7 +125,7 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if email == nil && displayName == nil && status == nil {
+		if displayName == nil && status == nil {
 			writeError(w, http.StatusBadRequest, "No fields to update")
 			return
 		}
@@ -128,10 +133,33 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 		if v, ok := raw["actor"]; ok {
 			_ = json.Unmarshal(v, &actor)
 		}
-		m, err := ms.members.Update(r.PathValue("id"), email, displayName, status)
+		m, err := ms.members.Update(r.PathValue("id"), displayName, status)
 		if err != nil {
 			writeMemberError(w, err)
 			return
+		}
+		// Member disable must cut access, not just relabel the row: revoke the
+		// member's token so the evt_ credential stops authenticating at once.
+		// Email is immutable, so there is exactly one address the token could
+		// have been minted under — m.Email. Grants are deliberately KEPT —
+		// restore preserves memberships — and the dataplane member-status gate
+		// (grpc.go checkMemberAccess) backstops any token issued out-of-band
+		// while disabled. Run on every PATCH that lands on disabled (not only
+		// the first): re-asserting "disabled ⇒ no token" is idempotent and
+		// self-heals a token slipped in via the CLI.
+		if status != nil && *status == members.StatusDisabled {
+			revoked := v.Tokens().RevokeToken(m.Email)
+			if revoked {
+				// Security-critical durability: the revocation must not sit on
+				// the 100ms persist debounce — a crash in that window would
+				// resurrect the revoked token on restart. Flush synchronously.
+				v.Tokens().Flush()
+			}
+			// A still-pending invite envelope for this member is NOT voided
+			// here: the invites store has no by-member lookup (RevokePending
+			// needs the handle, which this handler does not hold). Revoking the
+			// token above already kills the sealed value — an Unwrap after this
+			// point releases a token that no longer authenticates.
 		}
 		auditAdminMember(v, "admin.member.update", actor)
 		writeJSON(w, http.StatusOK, m)
@@ -205,6 +233,15 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// Durability invariant: a returned bundle implies the wrapped token is
+		// durable. Issue persisted the envelope synchronously (fsync+rename),
+		// but AddToken above sits on the tokens store's 100ms persist debounce
+		// — a crash inside that window would leave a durable envelope wrapping
+		// a token that no longer exists: an invite that can never authenticate,
+		// with no cleanup path. Flush the tokens store before the bundle (or
+		// the invited status) escapes. Flush runs the debounced persist
+		// synchronously and returns once it is on disk.
+		v.Tokens().Flush()
 		// The envelope is durably on disk (Issue is persist-before-return), so
 		// the member may now advance registered→invited. On failure, void the
 		// envelope and the token so no half-issued invite survives.

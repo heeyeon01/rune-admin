@@ -427,6 +427,75 @@ func TestSnapshotScrubsExpiredTokenWithoutUnwrap(t *testing.T) {
 	}
 }
 
+// TestShutdownVsDebouncedPersistOrdering guards the beginPersist restructure:
+// the debounce-timer callback used to Add to persistWG inside the write path,
+// AFTER an unlocked closed-check, so it could race a Shutdown whose Wait had
+// already seen a zero counter — WaitGroup misuse (-race can abort), a "final"
+// flush that was not final, and a persist landing after Shutdown returned.
+// A fully deterministic repro would need to pause the timer callback between
+// its closed-check and its write, which the store has no seam for, so this is
+// a stress harness: debounced writers (RevokePending) and Flush race Shutdown
+// across iterations (run under -race), and each iteration asserts the two
+// invariants that must hold regardless of interleaving — the file never
+// changes after Shutdown returns, and it always parses.
+func TestShutdownVsDebouncedPersistOrdering(t *testing.T) {
+	const iterations = 12
+	for i := 0; i < iterations; i++ {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "invites.yml")
+		s := NewStore()
+		if err := s.LoadFromFile(path); err != nil {
+			t.Fatal(err)
+		}
+		const n = 6
+		handles := make([]string, n)
+		for j := 0; j < n; j++ {
+			b := issueTest(t, s, "evt_sd_"+strconv.Itoa(j))
+			handles[j] = b.Handle
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() { // debounced writers racing Shutdown
+			defer wg.Done()
+			<-start
+			for _, h := range handles[:n-1] {
+				_ = s.RevokePending(h)
+			}
+		}()
+		go func() { // Flush racing Shutdown (it Waits on persistWG too)
+			defer wg.Done()
+			<-start
+			s.Flush()
+		}()
+		close(start)
+		s.Shutdown()
+		wg.Wait()
+
+		// Post-close mutation: only a writer leaked past Shutdown could ever
+		// put this on disk.
+		_ = s.RevokePending(handles[n-1])
+
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(persistDebounce + 50*time.Millisecond) // any leaked timer would have fired
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(before) != string(after) {
+			t.Fatalf("iteration %d: file changed after Shutdown returned (leaked persist)", i)
+		}
+		// Whatever interleaving won, the snapshot on disk is well-formed.
+		if err := NewStore().LoadFromFile(path); err != nil {
+			t.Fatalf("iteration %d: post-shutdown file does not load: %v", i, err)
+		}
+	}
+}
+
 func TestLoadRejectsUnparseableExpiresAt(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "invites.yml")
