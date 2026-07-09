@@ -20,6 +20,13 @@ import (
 // MaxMessageSize bounds gRPC frames.
 const MaxMessageSize = 256 * 1024 * 1024
 
+// publicOnlyScopeSentinel is the recall scope sent for a valid token that has no
+// group memberships. It is a non-UUID string that can never equal a real group
+// id (plan §6-D5), so runespace excludes every tagged item and returns only
+// empty-tag (public) records. This closes the fail-OPEN gap where an empty scope
+// would be read as "filtering off" and leak the whole org for decryption (Search).
+const publicOnlyScopeSentinel = "__rune_no_access__"
+
 // Vault is the runtime container shared by all RPC handlers and the admin UDS
 // server. It owns the token store, the runespace engine (all FHE keys + the
 // sole runespace client), and the audit logger. Construct via NewVault.
@@ -27,7 +34,7 @@ type Vault struct {
 	cfg    *Config
 	tokens *tokens.Store
 	groups *groups.Store
-	engine *crypto.Engine
+	engine vaultEngine
 	audit  *AuditLogger
 
 	// tagStats backs the group-delete sole-tag guard (plan §6-D7).
@@ -40,11 +47,10 @@ type Vault struct {
 
 // NewVault wires all subsystems together. Caller is responsible for Close.
 func NewVault(cfg *Config, tokenStore *tokens.Store, groupStore *groups.Store, engine *crypto.Engine, audit *AuditLogger) *Vault {
-	return &Vault{
+	v := &Vault{
 		cfg:    cfg,
 		tokens: tokenStore,
 		groups: groupStore,
-		engine: engine,
 		audit:  audit,
 		bundleParams: crypto.KeysParams{
 			Root:  cfg.Keys.Path,
@@ -52,6 +58,13 @@ func NewVault(cfg *Config, tokenStore *tokens.Store, groupStore *groups.Store, e
 			Dim:   cfg.Keys.EmbeddingDim,
 		},
 	}
+	// Guard the assignment so a nil *crypto.Engine stays a nil interface: a
+	// typed-nil stored in the vaultEngine field would defeat the `engine == nil`
+	// checks in Insert/Search (Go typed-nil-in-interface trap).
+	if engine != nil {
+		v.engine = engine
+	}
+	return v
 }
 
 func defaultKeyID(_ *Config) string { return "vault-key" }
@@ -77,7 +90,7 @@ func (v *Vault) UseEngineTagStats() {
 // engineTagStats adapts crypto.Engine.GetTagStats to groups.TagStatsProvider.
 // The interface has no context, so it uses a background context — the call is
 // vault-internal and short (a manifest scan, plan §6-D7).
-type engineTagStats struct{ eng *crypto.Engine }
+type engineTagStats struct{ eng vaultEngine }
 
 func (a engineTagStats) GetTagStats(tags []string) (map[string]groups.TagStat, error) {
 	stats, err := a.eng.GetTagStats(context.Background(), tags)
@@ -277,11 +290,17 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 
 	// Recall scope = the caller's groups ∪ their recursive descendants,
 	// recomputed per request so a revoke takes effect immediately (plan §5).
-	// GAP: an empty scope (caller with no memberships) means "filtering off"
-	// by the team-based-filter contract — such a caller is not narrowed to
-	// public-only items. Closing that needs a filter-on/empty-scope mode in
-	// the mechanism (M3), not the vault surface.
 	scope := s.v.groups.RecallScope(user)
+	// fail-OPEN fix (plan §0 sustain): an empty scope (a valid token with no
+	// memberships) is treated by runespace as "filtering off" — it would return
+	// every record for the vault to decrypt (org-wide leak). Substitute a
+	// sentinel tag that matches no real group, so only empty-tag (public) items
+	// pass the filter: default-deny for private memories. The sentinel is
+	// non-UUID, so it can never collide with a real group id (plan §6-D5); this
+	// closes the gap on the vault surface with no runespace API change.
+	if len(scope) == 0 {
+		scope = []string{publicOnlyScopeSentinel}
+	}
 	hits, err := s.v.engine.Search(ctx, req.GetVector(), int(topK), scope...)
 	if err != nil {
 		statusStr = "error"
