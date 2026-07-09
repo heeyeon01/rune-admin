@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,7 +74,7 @@ func createMember(t *testing.T, ts *httptest.Server, email string) string {
 func TestAdminPostMembers(t *testing.T) {
 	ts, _ := memberAdminServer(t, newAdminTestVault(t))
 
-	// Valid create → 201 with invited status.
+	// Valid create → 201 with registered status (invite not yet issued).
 	resp, err := http.Post(ts.URL+"/members", "application/json",
 		bytes.NewReader([]byte(`{"email":"alice@corp.com","display_name":"Alice","actor":"heeyeon"}`)))
 	if err != nil {
@@ -84,7 +86,7 @@ func TestAdminPostMembers(t *testing.T) {
 	}
 	var m map[string]any
 	json.NewDecoder(resp.Body).Decode(&m)
-	if m["status"] != "invited" || m["email"] != "alice@corp.com" {
+	if m["status"] != "registered" || m["email"] != "alice@corp.com" {
 		t.Errorf("member = %+v", m)
 	}
 
@@ -224,5 +226,176 @@ func TestAdminInviteAuditEntry(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"user_id":"local-admin:heeyeon"`) {
 		t.Errorf("audit missing local-admin actor: %s", data)
+	}
+}
+
+// getMembers returns the decoded member list from GET /members.
+func getMembers(t *testing.T, ts *httptest.Server) []map[string]any {
+	t.Helper()
+	resp, err := http.Get(ts.URL + "/members")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Members []map[string]any `json:"members"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Members
+}
+
+// memberStatusByEmail finds a member by email and returns its status; ok is
+// false when no member has that email.
+func memberStatusByEmail(t *testing.T, ts *httptest.Server, email string) (string, bool) {
+	t.Helper()
+	for _, m := range getMembers(t, ts) {
+		if m["email"] == email {
+			return m["status"].(string), true
+		}
+	}
+	return "", false
+}
+
+func TestAdminRegisterWithGroupGrantAtomic(t *testing.T) {
+	v := newAdminTestVault(t)
+	g, err := v.Groups().CreateGroup("eng", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := memberAdminServer(t, v)
+
+	body := `{"email":"reg@corp.com","display_name":"Reg","group":"` + g.ID + `","group_role":"write","actor":"heeyeon"}`
+	resp, err := http.Post(ts.URL+"/members", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", resp.StatusCode)
+	}
+	var m map[string]any
+	json.NewDecoder(resp.Body).Decode(&m)
+	if m["status"] != "registered" {
+		t.Errorf("status = %v, want registered (invite not yet issued)", m["status"])
+	}
+	// The grant committed: a membership for the member email exists on the group.
+	found := false
+	for _, ms := range v.Groups().ListMemberships() {
+		if ms.User == "reg@corp.com" && ms.GroupID == g.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no membership for reg@corp.com on group %s", g.ID)
+	}
+}
+
+func TestAdminRegisterGrantRollsBackMemberOnFailure(t *testing.T) {
+	v := newAdminTestVault(t)
+	ts, _ := memberAdminServer(t, v)
+
+	// Grant onto a group that does not exist: the register+grant transaction
+	// fails and the just-created member must be rolled back entirely.
+	body := `{"email":"ghost@corp.com","display_name":"G","group":"no-such-group","group_role":"write","actor":"heeyeon"}`
+	resp, err := http.Post(ts.URL+"/members", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusCreated {
+		t.Fatalf("status = 201, want a failure (grant should have been rejected)")
+	}
+	// Rollback: the member left no trace.
+	if _, ok := memberStatusByEmail(t, ts, "ghost@corp.com"); ok {
+		t.Errorf("member ghost@corp.com survived a failed grant (rollback did not run)")
+	}
+	// And the freed email can be registered again (plain register).
+	if status := createAndStatus(t, ts, "ghost@corp.com"); status != "registered" {
+		t.Errorf("re-register after rollback status = %q, want registered", status)
+	}
+}
+
+// createAndStatus posts a plain member (no group) and returns its status.
+func createAndStatus(t *testing.T, ts *httptest.Server, email string) string {
+	t.Helper()
+	body := `{"email":"` + email + `","display_name":"X"}`
+	resp, err := http.Post(ts.URL+"/members", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	json.NewDecoder(resp.Body).Decode(&m)
+	return m["status"].(string)
+}
+
+func TestAdminInviteAdvancesMemberToInvited(t *testing.T) {
+	v := newAdminTestVault(t)
+	ts, _ := memberAdminServer(t, v)
+	id := createMember(t, ts, "adv@corp.com")
+
+	// A freshly created member is registered, not invited.
+	if status, _ := memberStatusByEmail(t, ts, "adv@corp.com"); status != "registered" {
+		t.Fatalf("pre-invite status = %q, want registered", status)
+	}
+	resp, err := http.Post(ts.URL+"/members/"+id+"/invite", "application/json",
+		bytes.NewReader([]byte(`{"role":"member","actor":"heeyeon"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("invite status = %d, want 201", resp.StatusCode)
+	}
+	// Issuing the envelope advanced the member registered→invited.
+	if status, _ := memberStatusByEmail(t, ts, "adv@corp.com"); status != "invited" {
+		t.Errorf("post-invite status = %q, want invited", status)
+	}
+}
+
+// errMailer always fails delivery, exercising the best-effort mail contract.
+type errMailer struct{}
+
+func (errMailer) SendInvite(_ context.Context, _ string, _ invites.ClearBundle, _ InviteConnInfo) error {
+	return fmt.Errorf("smtp unavailable")
+}
+
+func TestAdminInviteMailFailureIsNonFatal(t *testing.T) {
+	v := newAdminTestVault(t)
+	ms := &memberSubsystem{
+		members: members.NewStore(),
+		invites: invites.NewStore(),
+		mailer:  errMailer{},
+		conn:    InviteConnInfo{VaultEndpoint: "vault.example:8443"},
+		ttl:     30 * time.Minute,
+	}
+	ts := httptest.NewServer(buildAdminMux(v, ms))
+	t.Cleanup(ts.Close)
+
+	id := createMember(t, ts, "mailfail@corp.com")
+	resp, err := http.Post(ts.URL+"/members/"+id+"/invite", "application/json",
+		bytes.NewReader([]byte(`{"role":"member","actor":"heeyeon"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	// Mail delivery failed, but the invite was durably issued → still 201.
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("invite status = %d, want 201 (mail failure must be non-fatal)", resp.StatusCode)
+	}
+	// The invite stands: a token was minted and the member advanced to invited.
+	found := false
+	for _, tk := range v.Tokens().ListTokens() {
+		if tk.User == "mailfail@corp.com" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("token not issued despite a successful (mail-failed) invite")
+	}
+	if status, _ := memberStatusByEmail(t, ts, "mailfail@corp.com"); status != "invited" {
+		t.Errorf("status = %q, want invited", status)
 	}
 }

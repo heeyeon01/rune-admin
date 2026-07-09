@@ -109,6 +109,13 @@ type IssueParams struct {
 // Issue wraps TokenValue behind a fresh opaque handle and returns the
 // secret-free clear bundle. The plaintext is sealed into the store only; it
 // is never part of the return value.
+//
+// Issue is persist-before-return, mirroring Unwrap: the envelope is written to
+// disk synchronously before the bundle is handed back, because "invited" is
+// defined as "the invite envelope is durably on disk" (design-decisions §8.3),
+// not merely "in memory" or "email sent". If the write fails the in-memory
+// insert is rolled back and the error is returned with no bundle, so a failed
+// Issue leaves no ghost envelope (the caller then revokes the minted token).
 func (s *Store) Issue(p IssueParams) (*ClearBundle, error) {
 	if p.MemberID == "" || p.Email == "" || p.Role == "" || p.TokenValue == "" {
 		return nil, fmt.Errorf("invite: member_id, email, role and token_value are all required")
@@ -147,7 +154,17 @@ func (s *Store) Issue(p IssueParams) (*ClearBundle, error) {
 	s.byLease[lease] = inv
 	bundle := inv.clearBundle()
 	s.mu.Unlock()
-	s.schedulePersist()
+
+	// Persist-before-return: the envelope must be durable on disk before we
+	// call it "invited". On a write failure, undo the in-memory insert so no
+	// ghost envelope (holding a live token) survives, and surface the error.
+	if err := s.persistNow(); err != nil {
+		s.mu.Lock()
+		delete(s.byHandle, handle)
+		delete(s.byLease, lease)
+		s.mu.Unlock()
+		return nil, fmt.Errorf("invite: persist envelope before release: %w", err)
+	}
 	return bundle, nil
 }
 

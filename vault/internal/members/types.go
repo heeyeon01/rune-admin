@@ -14,23 +14,28 @@ type Member struct {
 	ID          string `yaml:"id" json:"id"`                     // immutable UUIDv4
 	Email       string `yaml:"email" json:"email"`               // unique, mutable
 	DisplayName string `yaml:"display_name" json:"display_name"` // free text
-	Status      string `yaml:"status" json:"status"`             // active|invited|disabled
+	Status      string `yaml:"status" json:"status"`             // registered|invited|active|disabled
 	CreatedAt   string `yaml:"created_at" json:"created_at"`     // RFC3339 UTC
 }
 
-// Member status enum. A freshly registered member is "invited" until the
-// invite is accepted (Activate); "disabled" is a soft delete that keeps the
-// row (and its email reservation) but bars access.
+// Member status enum and lifecycle: registered → invited → active.
+// A freshly registered member is "registered" — created and (in the atomic
+// register+grant flow) granted a group role, but with no invite envelope
+// issued yet. Issuing the invite envelope advances it to "invited"
+// (MarkInvited); accepting that invite advances it to "active" (Activate).
+// "disabled" is a soft delete that keeps the row (and its email reservation)
+// but bars access. Seat counting starts at "invited" (design-decisions §8.3).
 const (
-	StatusActive   = "active"
-	StatusInvited  = "invited"
-	StatusDisabled = "disabled"
+	StatusRegistered = "registered"
+	StatusInvited    = "invited"
+	StatusActive     = "active"
+	StatusDisabled   = "disabled"
 )
 
-// validStatus reports whether s is one of the three known member statuses.
+// validStatus reports whether s is one of the known member statuses.
 func validStatus(s string) bool {
 	switch s {
-	case StatusActive, StatusInvited, StatusDisabled:
+	case StatusRegistered, StatusInvited, StatusActive, StatusDisabled:
 		return true
 	default:
 		return false
@@ -39,9 +44,10 @@ func validStatus(s string) bool {
 
 // allowedStatusTransition encodes the Update status rules: any state may be
 // soft-deleted (→disabled); a disabled member may be restored (→active); a
-// no-op (from==to) is allowed. invited→active is deliberately NOT allowed
-// here — that transition is owned by Activate (the invite-accept hook), so a
-// PATCH cannot silently activate a member who never accepted.
+// no-op (from==to) is allowed. The forward lifecycle hops are deliberately NOT
+// allowed here: registered→invited is owned by MarkInvited (the invite-issue
+// hook) and invited→active by Activate (the invite-accept hook), so a PATCH
+// cannot silently advance a member who was never invited or never accepted.
 func allowedStatusTransition(from, to string) bool {
 	switch {
 	case from == to:

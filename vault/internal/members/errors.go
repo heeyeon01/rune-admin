@@ -30,9 +30,10 @@ func (e ErrInvalidEmail) Error() string {
 }
 
 // ErrInvalidStatus is returned when a status value is not one of
-// active|invited|disabled, or when a requested transition is not allowed.
+// registered|invited|active|disabled, or when a requested transition is not
+// allowed.
 type ErrInvalidStatus struct{ Status string }
 
 func (e ErrInvalidStatus) Error() string {
-	return fmt.Sprintf("invalid member status %q (expected active|invited|disabled, and a permitted transition)", e.Status)
+	return fmt.Sprintf("invalid member status %q (expected registered|invited|active|disabled, and a permitted transition)", e.Status)
 }

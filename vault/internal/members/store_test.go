@@ -18,7 +18,7 @@ func writeFile(t *testing.T, path, content string) {
 
 func strptr(s string) *string { return &s }
 
-func TestAddAssignsUUIDAndInvitedStatus(t *testing.T) {
+func TestAddAssignsUUIDAndRegisteredStatus(t *testing.T) {
 	s := NewStore()
 	m, err := s.Add("alice@corp.com", "Alice")
 	if err != nil {
@@ -27,8 +27,8 @@ func TestAddAssignsUUIDAndInvitedStatus(t *testing.T) {
 	if !isCanonicalUUID(m.ID) {
 		t.Errorf("id %q is not a canonical UUID", m.ID)
 	}
-	if m.Status != StatusInvited {
-		t.Errorf("status = %q, want %q", m.Status, StatusInvited)
+	if m.Status != StatusRegistered {
+		t.Errorf("status = %q, want %q", m.Status, StatusRegistered)
 	}
 	if m.DisplayName != "Alice" || m.Email != "alice@corp.com" {
 		t.Errorf("member = %+v", m)
@@ -132,7 +132,16 @@ func TestUpdateInvalidStatusRejected(t *testing.T) {
 	if _, err := s.Update(m.ID, nil, nil, strptr("bogus")); !errors.As(err, new(ErrInvalidStatus)) {
 		t.Errorf("bogus status = %v, want ErrInvalidStatus", err)
 	}
-	// Disallowed transition: invited->active is owned by Activate, not Update.
+	// Forward lifecycle hops are not reachable via Update (PATCH): a fresh
+	// member is "registered", and registered->active is not allowed here.
+	if _, err := s.Update(m.ID, nil, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
+		t.Errorf("registered->active via Update = %v, want ErrInvalidStatus", err)
+	}
+	// MarkInvited performs registered->invited.
+	if err := s.MarkInvited(m.ID); err != nil {
+		t.Errorf("MarkInvited = %v", err)
+	}
+	// invited->active is still not reachable via Update — it is owned by Activate.
 	if _, err := s.Update(m.ID, nil, nil, strptr(StatusActive)); !errors.As(err, new(ErrInvalidStatus)) {
 		t.Errorf("invited->active via Update = %v, want ErrInvalidStatus", err)
 	}
@@ -142,6 +151,53 @@ func TestUpdateInvalidStatusRejected(t *testing.T) {
 	}
 	if got, _ := s.Get(m.ID); got.Status != StatusActive {
 		t.Errorf("status after Activate = %q, want active", got.Status)
+	}
+}
+
+func TestMarkInvitedIsIdempotentAndGated(t *testing.T) {
+	s := NewStore()
+	m, _ := s.Add("mi@corp.com", "MI")
+	if got, _ := s.Get(m.ID); got.Status != StatusRegistered {
+		t.Fatalf("fresh member status = %q, want registered", got.Status)
+	}
+	if err := s.MarkInvited(m.ID); err != nil {
+		t.Fatalf("MarkInvited = %v", err)
+	}
+	if got, _ := s.Get(m.ID); got.Status != StatusInvited {
+		t.Errorf("status after MarkInvited = %q, want invited", got.Status)
+	}
+	// Idempotent for an already-invited member.
+	if err := s.MarkInvited(m.ID); err != nil {
+		t.Errorf("MarkInvited (idempotent) = %v", err)
+	}
+	// An active member cannot be re-invited.
+	if err := s.Activate(m.ID); err != nil {
+		t.Fatalf("Activate = %v", err)
+	}
+	if err := s.MarkInvited(m.ID); !errors.As(err, new(ErrInvalidStatus)) {
+		t.Errorf("MarkInvited(active) = %v, want ErrInvalidStatus", err)
+	}
+	// A missing id is ErrMemberNotFound.
+	if err := s.MarkInvited("no-such-id"); !errors.As(err, new(ErrMemberNotFound)) {
+		t.Errorf("MarkInvited(missing) = %v, want ErrMemberNotFound", err)
+	}
+}
+
+func TestRemoveHardDeletesAndFreesEmail(t *testing.T) {
+	s := NewStore()
+	m, _ := s.Add("rm@corp.com", "RM")
+	if err := s.Remove(m.ID); err != nil {
+		t.Fatalf("Remove = %v", err)
+	}
+	if _, err := s.Get(m.ID); !errors.As(err, new(ErrMemberNotFound)) {
+		t.Errorf("Get after Remove = %v, want ErrMemberNotFound", err)
+	}
+	// The email is freed (hard delete, not soft): it may be reused.
+	if _, err := s.Add("rm@corp.com", "RM2"); err != nil {
+		t.Errorf("re-add freed email = %v, want nil", err)
+	}
+	if err := s.Remove("no-such-id"); !errors.As(err, new(ErrMemberNotFound)) {
+		t.Errorf("Remove(missing) = %v, want ErrMemberNotFound", err)
 	}
 }
 
@@ -166,7 +222,7 @@ func TestPersistAndReloadRoundtrip(t *testing.T) {
 		t.Fatalf("reload: %v", err)
 	}
 	got1, err := s2.Get(m1.ID)
-	if err != nil || got1.Email != "g@corp.com" || got1.Status != StatusInvited {
+	if err != nil || got1.Email != "g@corp.com" || got1.Status != StatusRegistered {
 		t.Errorf("reloaded m1 = (%+v, %v)", got1, err)
 	}
 	got2, err := s2.Get(m2.ID)

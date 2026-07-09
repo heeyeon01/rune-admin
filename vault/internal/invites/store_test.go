@@ -188,9 +188,10 @@ func TestConcurrentUnwrapPersistsAllConsumedToDisk(t *testing.T) {
 		b := issueTest(t, s, "evt_conc_"+strconv.Itoa(i))
 		handles[i] = b.Handle
 	}
-	// Persist the all-pending baseline and drop the Issue debounce timers so
-	// the only writers during the race below are the synchronous Unwrap
-	// persists.
+	// The all-pending baseline is already durable (Issue is persist-before-
+	// return); Flush is a belt-and-suspenders no-op guaranteeing no writer is
+	// in flight, so the only writers during the race below are the synchronous
+	// Unwrap persists.
 	s.Flush()
 
 	var wg sync.WaitGroup

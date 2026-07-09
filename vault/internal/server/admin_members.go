@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/invites"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 )
@@ -38,6 +40,8 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 		var body struct {
 			Email       string `json:"email"`
 			DisplayName string `json:"display_name"`
+			Group       string `json:"group"`      // optional: group ref to grant on registration
+			GroupRole   string `json:"group_role"` // required iff group is set: read|write|edit
 			Actor       string `json:"actor"`
 		}
 		if err := readJSON(r, &body); err != nil {
@@ -48,10 +52,46 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusBadRequest, "Missing required field: email")
 			return
 		}
+		// Atomic register+grant (design-decisions §8.3): when a group is named,
+		// registration and the group grant are one transaction. Validate the
+		// role before creating anything; then, if the grant fails, hard-remove
+		// the just-created member so a rejected grant leaves no half-registered
+		// ghost. No token is issued here — that is a separate, later step
+		// (POST /members/{id}/invite), so a failed grant strands no credential.
+		var grantRole groups.Role
+		if body.Group != "" {
+			if body.GroupRole == "" {
+				writeError(w, http.StatusBadRequest, "Missing required field: group_role (required when group is set)")
+				return
+			}
+			role, perr := groups.ParseRole(body.GroupRole)
+			if perr != nil {
+				writeError(w, http.StatusBadRequest, perr.Error())
+				return
+			}
+			grantRole = role
+		}
 		m, err := ms.members.Add(body.Email, body.DisplayName)
 		if err != nil {
 			writeMemberError(w, err)
 			return
+		}
+		if body.Group != "" {
+			if _, gerr := v.Groups().Grant(m.Email, body.Group, grantRole, localAdminActor(body.Actor)); gerr != nil {
+				// The transaction did not commit: undo the member.
+				_ = ms.members.Remove(m.ID)
+				ms.members.Flush()
+				writeGroupError(w, gerr)
+				return
+			}
+			// Commit the pair durably. Two YAML stores can't share one fsync, so
+			// a crash between the two flushes could still leave a member without
+			// its grant; the rollback above covers the common (grant-rejected)
+			// case, and the residual window is the same two-file gap the
+			// token/group stores already live with (see DELETE /tokens).
+			ms.members.Flush()
+			v.Groups().Flush()
+			auditAdminGroup(v, "admin.group.grant", body.Actor)
 		}
 		auditAdminMember(v, "admin.member.create", body.Actor)
 		writeJSON(w, http.StatusCreated, m)
@@ -117,10 +157,16 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeMemberError(w, err)
 			return
 		}
-		// Only active/invited members may be invited; a disabled member must
-		// be restored first.
-		if m.Status == members.StatusDisabled {
+		// Only a registered member (first invite) or an already-invited member
+		// (idempotent re-issue) may be invited. A disabled member must be
+		// restored first; an active member has already accepted and holds a
+		// token, so re-inviting it is a conflict.
+		switch m.Status {
+		case members.StatusDisabled:
 			writeError(w, http.StatusConflict, fmt.Sprintf("member '%s' is disabled", id))
+			return
+		case members.StatusActive:
+			writeError(w, http.StatusConflict, fmt.Sprintf("member '%s' is already active (invite already accepted)", id))
 			return
 		}
 		// Pre-checks so error mapping is precise without matching untyped
@@ -159,9 +205,24 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if err := ms.mailer.SendInvite(r.Context(), m.Email, *bundle, ms.conn); err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("invite issued but delivery failed: %v", err))
+		// The envelope is durably on disk (Issue is persist-before-return), so
+		// the member may now advance registered→invited. On failure, void the
+		// envelope and the token so no half-issued invite survives.
+		if err := ms.members.MarkInvited(m.ID); err != nil {
+			_ = ms.invites.RevokePending(bundle.Handle)
+			v.Tokens().RevokeToken(m.Email)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("invite issued but member could not be advanced: %v", err))
 			return
+		}
+		ms.members.Flush()
+		// Email is a best-effort notification sent AFTER the invite is durably
+		// issued (design-decisions §8.3): "invited" means the envelope is on
+		// disk, not that mail was delivered. A delivery failure does NOT fail
+		// the request or roll back state — the operator resends; the invite
+		// stands.
+		if err := ms.mailer.SendInvite(r.Context(), m.Email, *bundle, ms.conn); err != nil {
+			slog.Warn("invite mail delivery failed; invite stands, operator can resend",
+				"member_id", m.ID, "email", m.Email, "err", err)
 		}
 		auditAdminMember(v, "admin.invite.issue", body.Actor)
 		writeJSON(w, http.StatusCreated, bundle)

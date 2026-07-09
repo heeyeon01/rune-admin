@@ -90,8 +90,10 @@ func (s *Store) LoadFromFile(path string) error {
 	return nil
 }
 
-// Add registers a new member with status "invited". The email must be unique
-// and pass the person-key check; the id is a fresh immutable UUIDv4.
+// Add registers a new member with status "registered" — the lifecycle entry
+// state, before any invite envelope is issued. The email must be unique and
+// pass the person-key check; the id is a fresh immutable UUIDv4. Advancing to
+// "invited" is a separate step (MarkInvited) driven by invite issuance.
 func (s *Store) Add(email, displayName string) (*Member, error) {
 	if err := validateMemberEmail(email); err != nil {
 		return nil, ErrInvalidEmail{Email: email}
@@ -110,7 +112,7 @@ func (s *Store) Add(email, displayName string) (*Member, error) {
 		ID:          id,
 		Email:       email,
 		DisplayName: displayName,
-		Status:      StatusInvited,
+		Status:      StatusRegistered,
 		CreatedAt:   s.now().Format(time.RFC3339),
 	}
 	s.byID[id] = m
@@ -229,6 +231,50 @@ func (s *Store) Activate(id string) error {
 		return ErrInvalidStatus{Status: StatusActive}
 	}
 	m.Status = StatusActive
+	s.mu.Unlock()
+	s.schedulePersist()
+	return nil
+}
+
+// MarkInvited advances a registered member to invited — the invite-issue hook
+// (the caller flips the member here once its invite envelope is durably on
+// disk, so the member state only ever reflects a real, persisted invite). It
+// is idempotent for an already-invited member; an active or disabled member
+// cannot be (re-)invited this way and is rejected.
+func (s *Store) MarkInvited(id string) error {
+	s.mu.Lock()
+	m, ok := s.byID[id]
+	if !ok {
+		s.mu.Unlock()
+		return ErrMemberNotFound{Ref: id}
+	}
+	if m.Status == StatusInvited {
+		s.mu.Unlock()
+		return nil
+	}
+	if m.Status != StatusRegistered {
+		s.mu.Unlock()
+		return ErrInvalidStatus{Status: StatusInvited}
+	}
+	m.Status = StatusInvited
+	s.mu.Unlock()
+	s.schedulePersist()
+	return nil
+}
+
+// Remove hard-deletes a member from both indexes. It exists for the atomic
+// register+grant rollback: if the group grant fails, the just-created member
+// must leave no trace (a soft-delete would strand a "disabled" ghost and keep
+// the email reserved). A missing id is ErrMemberNotFound.
+func (s *Store) Remove(id string) error {
+	s.mu.Lock()
+	m, ok := s.byID[id]
+	if !ok {
+		s.mu.Unlock()
+		return ErrMemberNotFound{Ref: id}
+	}
+	delete(s.byID, id)
+	delete(s.byEmail, m.Email)
 	s.mu.Unlock()
 	s.schedulePersist()
 	return nil
