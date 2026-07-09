@@ -326,3 +326,160 @@ func TestPersistReloadRoundtripAndFileMode(t *testing.T) {
 		t.Errorf("reloaded unwrap = (%q, %v), want (evt_keep17a, nil)", tok, err)
 	}
 }
+
+// TestUnwrapAgeOutScrubsSealedToken guards the fix for the age-out leak: when
+// an Unwrap finds a pending invite past its TTL, it flips it to expired AND
+// scrubs the sealed evt_ plaintext, so the token never lingers on disk.
+func TestUnwrapAgeOutScrubsSealedToken(t *testing.T) {
+	base := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invites.yml")
+	s := NewStore()
+	if err := s.LoadFromFile(path); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return base }
+	b := issueTest(t, s, "evt_ageout20") // ExpiresAt = base + 30m
+
+	s.now = func() time.Time { return base.Add(31 * time.Minute) }
+	if _, _, err := s.Unwrap(b.Handle); !errors.As(err, new(ErrInviteExpired)) {
+		t.Fatalf("aged unwrap = %v, want ErrInviteExpired", err)
+	}
+	if got := s.byHandle[b.Handle]; got.Status != StatusExpired || got.TokenValue != "" {
+		t.Errorf("after age-out: status=%q tokenValue=%q, want expired/empty", got.Status, got.TokenValue)
+	}
+	s.Flush()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "evt_ageout20") {
+		t.Errorf("aged-out invite left its token on disk: %s", data)
+	}
+}
+
+// TestRevokePendingSurvivesShutdown guards the fix for the shutdown-flush loss:
+// a RevokePending is debounced, so a Shutdown that does not flush would lose it
+// and resurrect the invite as pending (with a live token) on reload.
+func TestRevokePendingSurvivesShutdown(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invites.yml")
+	s := NewStore()
+	if err := s.LoadFromFile(path); err != nil {
+		t.Fatal(err)
+	}
+	b := issueTest(t, s, "evt_revsd21")
+	if err := s.RevokePending(b.Handle); err != nil {
+		t.Fatal(err)
+	}
+	// Shutdown WITHOUT an explicit Flush — the debounced revoke must still land.
+	s.Shutdown()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "evt_revsd21") {
+		t.Errorf("revoked token survived on disk after shutdown: %s", data)
+	}
+	s2 := NewStore()
+	if err := s2.LoadFromFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s2.Unwrap(b.Handle); !errors.As(err, new(ErrInviteExpired)) {
+		t.Errorf("reloaded revoked invite unwrap = %v, want ErrInviteExpired (revoke must be durable)", err)
+	}
+}
+
+// TestSnapshotScrubsExpiredTokenWithoutUnwrap locks in the path-independent
+// scrub: an invite that ages out but is NEVER Unwrapped (the common case —
+// the invitee never clicks) must still have its sealed token blanked on disk
+// by any later persist, while a still-live pending invite keeps its token.
+func TestSnapshotScrubsExpiredTokenWithoutUnwrap(t *testing.T) {
+	base := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invites.yml")
+	s := NewStore()
+	if err := s.LoadFromFile(path); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return base }
+	issueTest(t, s, "evt_neverclicked30") // invite A, expires base+30m
+
+	// A ages out; nobody unwraps it. A later, unrelated Issue triggers a
+	// synchronous snapshot that re-serializes A — which must scrub A's token.
+	s.now = func() time.Time { return base.Add(31 * time.Minute) }
+	if _, err := s.Issue(IssueParams{
+		MemberID: "m2", Email: "b@corp.com", Role: "member",
+		TokenValue: "evt_live31", CreationPath: "test.path", TTL: 30 * time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "evt_neverclicked30") {
+		t.Errorf("expired-but-never-unwrapped invite left its token on disk: %s", data)
+	}
+	if !strings.Contains(string(data), "evt_live31") {
+		t.Errorf("live pending invite lost its token on disk: %s", data)
+	}
+}
+
+func TestLoadRejectsUnparseableExpiresAt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invites.yml")
+	content := `invites:
+  - handle: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    member_id: m1
+    email: u@corp.com
+    token_value: evt_x
+    role: member
+    lease_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    creation_path: test.path
+    created_at: "2026-07-08T00:00:00Z"
+    expires_at: "not-a-timestamp"
+    status: pending
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore().LoadFromFile(path); err == nil || !strings.Contains(err.Error(), "expires_at") {
+		t.Errorf("load = %v, want an expires_at parse error", err)
+	}
+}
+
+func TestLoadRejectsTooPermissiveFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invites.yml")
+	content := `invites:
+  - handle: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    member_id: m1
+    email: u@corp.com
+    token_value: evt_x
+    role: member
+    lease_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    creation_path: test.path
+    created_at: "2026-07-08T00:00:00Z"
+    expires_at: "2026-07-08T00:30:00Z"
+    status: pending
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Force a group/other-readable mode regardless of umask.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore().LoadFromFile(path); err == nil || !strings.Contains(err.Error(), "too-permissive") {
+		t.Errorf("load of 0644 file = %v, want a too-permissive mode error", err)
+	}
+	// The same file, owner-only, loads cleanly.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore().LoadFromFile(path); err != nil {
+		t.Errorf("0600 load = %v, want nil", err)
+	}
+}

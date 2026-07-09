@@ -61,6 +61,15 @@ func (s *Store) LoadFromFile(path string) error {
 		}
 		return fmt.Errorf("read invites file %s: %w", path, err)
 	}
+	// invites.yml holds pending evt_ plaintext, so it must stay owner-only
+	// (Issue writes it 0600). Refuse to load a secrets file that group/other
+	// can access — looser perms mean a token may already be exposed. Fail
+	// closed: a bad perm fails startup, like the validation errors below.
+	if info, serr := os.Stat(path); serr != nil {
+		return fmt.Errorf("stat invites file %s: %w", path, serr)
+	} else if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("invites file %s has too-permissive mode %04o (must be 0600, owner-only)", path, perm)
+	}
 	var doc struct {
 		Invites []Invite `yaml:"invites"`
 	}
@@ -80,6 +89,14 @@ func (s *Store) LoadFromFile(path string) error {
 		}
 		if !validInviteStatus(inv.Status) {
 			return fmt.Errorf("invites file %s: entry %d has invalid status %q", path, i, inv.Status)
+		}
+		// A non-empty ExpiresAt must parse: isExpiredLocked treats an
+		// unparseable timestamp as never-expires, which would keep a pending
+		// invite (and its live token) alive forever. Fail closed on load.
+		if inv.ExpiresAt != "" {
+			if _, perr := time.Parse(time.RFC3339, inv.ExpiresAt); perr != nil {
+				return fmt.Errorf("invites file %s: entry %d has unparseable expires_at %q: %w", path, i, inv.ExpiresAt, perr)
+			}
 		}
 		if _, dup := s.byHandle[inv.Handle]; dup {
 			return fmt.Errorf("invites file %s: duplicate handle '%s'", path, inv.Handle)
@@ -204,7 +221,11 @@ func (s *Store) Unwrap(handle string) (token, memberID string, err error) {
 		// If a pending invite has aged out, flag it expired durably-ish via
 		// the debounce, then report expiry.
 		if _, isExpired := gErr.(ErrInviteExpired); isExpired && inv.Status == StatusPending {
+			// Age-out during Unwrap: scrub the in-memory plaintext too (parity
+			// with RevokePending and the consume path). writeSnapshot keeps any
+			// expired token off disk regardless of which path ages it out.
 			inv.Status = StatusExpired
+			inv.TokenValue = ""
 			s.mu.Unlock()
 			s.schedulePersist()
 			return "", "", gErr
@@ -300,15 +321,23 @@ func (s *Store) isExpiredLocked(inv *Invite) bool {
 
 // ── persistence ─────────────────────────────────────────────────────
 
-// Shutdown cancels any pending persist and waits for in-flight writes.
+// Shutdown flushes the latest state, then cancels persistence and waits for
+// in-flight writes. The final flush is unconditional: a debounced mutation
+// (e.g. RevokePending) may not be on disk yet, and the cancelled timer will
+// not fire — writeSnapshot writes current in-memory state, so a redundant
+// flush is harmless, whereas a skipped one could resurrect a revoked invite
+// as pending (with its live token) after a restart.
 func (s *Store) Shutdown() {
 	s.persistMu.Lock()
-	s.persistClosed = true
 	if s.persistTimer != nil {
 		s.persistTimer.Stop()
 		s.persistTimer = nil
 	}
+	s.persistClosed = true
 	s.persistMu.Unlock()
+	if err := s.writeSnapshot(); err != nil {
+		fmt.Fprintf(os.Stderr, "invites: shutdown flush failed: %v\n", err)
+	}
 	s.persistWG.Wait()
 }
 
@@ -403,7 +432,16 @@ func (s *Store) writeSnapshot() error {
 		Invites []Invite `yaml:"invites"`
 	}{Invites: make([]Invite, 0, len(handles))}
 	for _, h := range handles {
-		doc.Invites = append(doc.Invites, *s.byHandle[h])
+		inv := *s.byHandle[h]
+		// Never let an expired or terminal invite's sealed plaintext reach disk
+		// — including a pending invite that aged out and was never Unwrapped
+		// (the common expiry case: the invitee never clicks). This makes the
+		// scrub path-independent; a still-live pending invite keeps its token so
+		// it survives a restart.
+		if inv.Status != StatusPending || s.isExpiredLocked(&inv) {
+			inv.TokenValue = ""
+		}
+		doc.Invites = append(doc.Invites, inv)
 	}
 	s.mu.RUnlock()
 
@@ -444,11 +482,39 @@ func atomicWriteYAML(path string, data any) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	// fsync the temp file's bytes before the rename: the atomic rename only
+	// guarantees the name swap, not that the contents reached the platter, so
+	// a power loss after the rename could otherwise surface an empty/partial
+	// file — and for invites.yml that means a consumed invite reverting to
+	// pending, re-releasing its token.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	// fsync the directory so the rename entry itself is durable across power loss.
+	return fsyncDir(dir)
+}
+
+// fsyncDir flushes a directory so a rename into it survives power loss.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 // randHex returns 16 random bytes as a 32-char lowercase hex string.
