@@ -107,8 +107,12 @@ func (s *Store) SetLimits(l Limits) {
 
 // LoadFromFiles reads groups and memberships from YAML at startup.
 // Missing files leave the store empty (a fresh vault has no groups).
-// A cyclic or over-deep tree, an unknown parent/group reference, or a
+// A cyclic or over-deep tree, an unknown parent reference, or a
 // duplicate id/name fails the load — and with it, daemon startup.
+// One case is fail-soft: a membership row referencing an unknown group
+// is DROPPED with a warning instead of failing the load — the
+// groups/memberships persist pair is not crash-atomic (see doPersist),
+// and dropping the row only ever reduces access (fail-closed).
 func (s *Store) LoadFromFiles(groupsPath, membershipsPath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -178,7 +182,15 @@ func (s *Store) LoadFromFiles(groupsPath, membershipsPath string) error {
 				return fmt.Errorf("memberships file %s: entry %d has invalid role %q", membershipsPath, i, string(m.Role))
 			}
 			if _, ok := s.groups[m.GroupID]; !ok {
-				return fmt.Errorf("memberships file %s: entry %d references unknown group '%s'", membershipsPath, i, m.GroupID)
+				// Dangling row — the pair is written as two separate renames
+				// (see doPersist), so a crash between them (e.g. after a
+				// revoke+delete inside one debounce window) can strand a
+				// membership whose group is already gone. Dropping it is
+				// access-reducing (fail-closed); failing the load would wedge
+				// daemon startup on a state no operator command can repair.
+				fmt.Fprintf(os.Stderr, "groups: memberships file %s: entry %d references unknown group '%s' — dropping membership for user '%s'\n",
+					membershipsPath, i, m.GroupID, m.User)
+				continue
 			}
 			if s.memberships[m.User] == nil {
 				s.memberships[m.User] = make(map[string]*Membership)
@@ -638,6 +650,10 @@ func (s *Store) doPersist() {
 	}{Memberships: members}
 	s.mu.RUnlock()
 
+	// Each file is renamed atomically, but the PAIR is not: a crash between
+	// the two renames leaves them out of sync. Contract: groups first, so
+	// the stale side is always memberships — and LoadFromFiles drops (never
+	// trusts) membership rows whose group is missing.
 	if err := atomicWriteYAML(groupsPath, groupsDoc); err != nil {
 		fmt.Fprintf(os.Stderr, "groups: persist groups failed: %v\n", err)
 	}

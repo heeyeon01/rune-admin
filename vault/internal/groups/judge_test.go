@@ -191,6 +191,49 @@ func TestRecallScope(t *testing.T) {
 	}
 }
 
+// TestPermissionsNoExistenceOracle — a nonexistent rootRef must be
+// indistinguishable from an existing group outside the caller's reach:
+// both yield the caller's direct memberships plus an EMPTY tree, never
+// an error. A distinguishable not-found would let any valid token
+// enumerate which group ids/names exist org-wide (resolveLocked also
+// matches display names).
+func TestPermissionsNoExistenceOracle(t *testing.T) {
+	s, _, _, search := testTree(t)
+	// An existing root the caller cannot reach at all (sibling of hq, so
+	// its subtree shares nothing with the caller's recall scope).
+	secret, err := s.CreateGroup("z-secret", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustGrant(t, s, "minho@corp.com", search.ID, RoleRead)
+
+	unreachable, err := s.Permissions("minho@corp.com", secret.ID)
+	if err != nil {
+		t.Fatalf("Permissions(unreachable existing group) = %v, want nil error", err)
+	}
+	if len(unreachable.Tree) != 0 {
+		t.Fatalf("unreachable tree = %+v, want empty", unreachable.Tree)
+	}
+	if len(unreachable.Memberships) != 1 || unreachable.Memberships[0].GroupID != search.ID {
+		t.Fatalf("memberships = %+v, want minho's direct (search-part) row", unreachable.Memberships)
+	}
+
+	for _, ref := range []string{"no-such-id", "no-such-name"} {
+		nonexistent, err := s.Permissions("minho@corp.com", ref)
+		if err != nil {
+			t.Fatalf("Permissions(%q) = %v, want nil error (no existence oracle)", ref, err)
+		}
+		if !reflect.DeepEqual(nonexistent, unreachable) {
+			t.Errorf("Permissions(%q) = %+v, want deep-equal to unreachable-group view %+v", ref, nonexistent, unreachable)
+		}
+	}
+	// Same guarantee when the unreachable ref is a display name.
+	byName, err := s.Permissions("minho@corp.com", "z-secret")
+	if err != nil || !reflect.DeepEqual(byName, unreachable) {
+		t.Errorf("Permissions(by unreachable name) = (%+v, %v), want the same empty-tree view", byName, err)
+	}
+}
+
 func TestRevokeIsImmediate(t *testing.T) {
 	s, hq, _, _ := testTree(t)
 	mustGrant(t, s, "u@corp.com", hq.ID, RoleWrite)
@@ -212,7 +255,7 @@ func TestRevokeIsImmediate(t *testing.T) {
 // TestCaptureTagSet — plan §5/§6-D6 capture rules (the §0 anti-leak gate).
 func TestCaptureTagSet(t *testing.T) {
 	s, hq, dev, search := testTree(t)
-	mustGrant(t, s, "jisoo@corp.com", hq.ID, RoleWrite)    // direct write at hq
+	mustGrant(t, s, "jisoo@corp.com", hq.ID, RoleWrite)     // direct write at hq
 	mustGrant(t, s, "reader@corp.com", search.ID, RoleRead) // read only
 
 	t.Run("default = direct write groups only", func(t *testing.T) {

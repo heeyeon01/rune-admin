@@ -267,16 +267,6 @@ func TestLoadRejectsBadReferences(t *testing.T) {
 		}
 	})
 
-	t.Run("membership to unknown group", func(t *testing.T) {
-		gp := filepath.Join(dir, "g3.yml")
-		mp := filepath.Join(dir, "m3.yml")
-		writeFile(t, gp, "groups:\n  - id: aaaa\n    name: a\n    created_at: \"2026-07-06T00:00:00Z\"\n")
-		writeFile(t, mp, "memberships:\n  - user: u@corp.com\n    group_id: missing\n    role: read\n    granted_by: x\n    granted_at: \"2026-07-06T00:00:00Z\"\n")
-		if err := NewStore().LoadFromFiles(gp, mp); err == nil {
-			t.Error("membership to unknown group should fail load")
-		}
-	})
-
 	t.Run("invalid role", func(t *testing.T) {
 		gp := filepath.Join(dir, "g4.yml")
 		mp := filepath.Join(dir, "m4.yml")
@@ -296,6 +286,41 @@ func TestLoadRejectsBadReferences(t *testing.T) {
 			t.Error("non-email membership user should fail load (key is an email)")
 		}
 	})
+}
+
+// TestLoadDropsDanglingMembership — crash-consistency tolerance for the
+// two-file persist pair (see doPersist): a membership row referencing a
+// group that no longer exists (crash between the groups and memberships
+// renames after a delete) must be dropped — access-reducing, fail-closed —
+// instead of failing the load and wedging daemon startup.
+func TestLoadDropsDanglingMembership(t *testing.T) {
+	dir := t.TempDir()
+	gp := filepath.Join(dir, "groups.yml")
+	mp := filepath.Join(dir, "memberships.yml")
+	writeFile(t, gp, "groups:\n  - id: aaaa\n    name: a\n    created_at: \"2026-07-06T00:00:00Z\"\n")
+	writeFile(t, mp, `memberships:
+  - user: keep@corp.com
+    group_id: aaaa
+    role: read
+    granted_by: x
+    granted_at: "2026-07-06T00:00:00Z"
+  - user: dangling@corp.com
+    group_id: deleted-group
+    role: edit
+    granted_by: x
+    granted_at: "2026-07-06T00:00:00Z"
+`)
+	s := NewStore()
+	if err := s.LoadFromFiles(gp, mp); err != nil {
+		t.Fatalf("load with dangling membership must succeed (operator boot wedge): %v", err)
+	}
+	ms := s.ListMemberships()
+	if len(ms) != 1 || ms[0].User != "keep@corp.com" || ms[0].GroupID != "aaaa" {
+		t.Errorf("memberships after load = %+v, want only keep@corp.com on aaaa", ms)
+	}
+	if got := s.RecallScope("dangling@corp.com"); len(got) != 0 {
+		t.Errorf("dangling user's recall scope = %v, want empty (dropped, not granted)", got)
+	}
 }
 
 func TestDeleteGroupUpdatesParentChildren(t *testing.T) {

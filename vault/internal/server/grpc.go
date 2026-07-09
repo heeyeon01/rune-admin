@@ -341,14 +341,14 @@ func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRe
 
 	view, err := s.v.groups.Permissions(user, req.GetRootGroup())
 	if err != nil {
-		st := mapGroupsError(err)
+		// An unknown root_group is NOT an error — the judge folds it into an
+		// empty tree, identical to an unreachable group, so the response can
+		// never oracle group existence. Anything surfacing here is an internal
+		// tree-invariant failure, so no NotFound-style mapping either.
 		statusStr = "error"
-		if st == codes.NotFound || st == codes.InvalidArgument {
-			statusStr = "denied"
-		}
 		ed := err.Error()
 		errDetail = &ed
-		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(st, err.Error())
+		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(codes.Internal, err.Error())
 	}
 
 	resp := &pb.GetPermissionsResponse{Me: user}

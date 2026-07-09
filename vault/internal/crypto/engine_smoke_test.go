@@ -49,7 +49,10 @@ func TestEngineSmoke(t *testing.T) {
 	}
 	t.Logf("inserted id=%s", id)
 
-	hits, err := eng.Search(ctx, vec, 5)
+	// Search refuses an empty scope (fail-closed default-deny), so pass the
+	// public-only sentinel (server.publicOnlyScopeSentinel): the smoke item is
+	// inserted untagged (public), and untagged items pass any scope filter.
+	hits, err := eng.Search(ctx, vec, 5, "__rune_no_access__")
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}

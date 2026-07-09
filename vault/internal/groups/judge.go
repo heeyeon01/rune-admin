@@ -154,6 +154,9 @@ func (s *Store) CaptureTagSet(user string, requested []string) ([]string, error)
 // (0 = root of the tree) with the caller's effective role there. rootRef ""
 // returns the whole reachable set; a non-empty rootRef restricts the tree to
 // that group's subtree (still intersected with what the caller may reach).
+// A rootRef that does not resolve is NOT an error: it yields the same view
+// as a group the caller cannot reach (direct memberships + empty tree), so
+// the response never oracles which group ids/names exist org-wide.
 // The per-user member-roles listing is NOT built here — the handler adds it
 // only for the organization admin.
 func (s *Store) Permissions(user, rootRef string) (PermissionsView, error) {
@@ -162,12 +165,16 @@ func (s *Store) Permissions(user, rootRef string) (PermissionsView, error) {
 
 	var restrict map[string]bool
 	if rootRef != "" {
-		g, err := s.resolveLocked(rootRef)
-		if err != nil {
-			return PermissionsView{}, err
-		}
+		// Resolve failure is deliberately swallowed: surfacing it would make
+		// nonexistent refs distinguishable from existing-but-unreachable ones,
+		// letting any valid token enumerate groups (resolveLocked also matches
+		// display names). restrict stays an allocated EMPTY set so the tree
+		// intersects to empty — a nil restrict would mean "no restriction"
+		// and leak the caller's whole reachable set instead.
 		restrict = make(map[string]bool)
-		s.collectSubtreeLocked(g.ID, restrict)
+		if g, err := s.resolveLocked(rootRef); err == nil {
+			s.collectSubtreeLocked(g.ID, restrict)
+		}
 	}
 
 	view := PermissionsView{User: user}

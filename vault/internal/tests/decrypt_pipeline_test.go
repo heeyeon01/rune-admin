@@ -1,19 +1,13 @@
 package tests
 
 import (
-	"context"
 	"encoding/json"
-	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
-	"github.com/CryptoLabInc/rune-admin/vault/internal/server"
-	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
-	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
 
 type fixtureBundle struct {
@@ -74,198 +68,66 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return b
 }
 
-// fixtureVault wires a Vault around the decrypted fixture bundle.
-// keys.path points at the temp dir copy of fixture keys so envector-go-sdk
-// can stage the bundle without touching the read-only fixture tree.
-func fixtureVault(t *testing.T, fb *fixtureBundle) *server.Vault {
-	t.Helper()
-	keyDir := t.TempDir()
-	for _, name := range []string{"EncKey.json", "EvalKey.json", "SecKey.json"} {
-		src := filepath.Join(fb.KeysDir, name)
-		if _, err := os.Stat(src); err != nil {
-			t.Skipf("fixture key %s missing: %v", name, err)
-		}
-		body, _ := os.ReadFile(src)
-		if err := os.WriteFile(filepath.Join(keyDir, name), body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// envector.OpenKeysFromFile expects WithKeyPath = directory containing
-	// the JSON envelopes; use keyDir directly + KeyID = "vault-key" so the
-	// joined path matches.
-	keysParams := crypto.KeysParams{Root: filepath.Dir(keyDir), KeyID: filepath.Base(keyDir), Dim: fb.Config.Dim}
-	keys, err := crypto.OpenSecretKey(keysParams)
-	if err != nil {
-		t.Fatalf("OpenSecretKey: %v", err)
-	}
-	t.Cleanup(func() { keys.Close() })
+// ── decrypt_scores (retired vault surface) ────────────────────────
+//
+// These tests drove the DecryptScores RPC: a base64 envector
+// CiphertextScore blob, decrypted with the vault's SecKey into per-shard
+// score vectors, flattened and ranked. That surface was removed when the
+// vault became the full-key runespace client (b3c95f5): score decryption
+// now happens inside runespace-go-sdk's client.Search, which returns
+// ranked hits directly (see crypto.Engine.Search), and the envector-format
+// fixture blob has no in-repo decoder anymore. The tests are kept as named
+// skips so the retirement is visible instead of silently deleted;
+// ranked-search coverage lives in TestEngineSmoke / TestVaultServiceL2
+// (RUNESPACE_ADDR-gated) against a live engine.
 
-	cfg := &server.Config{
-		Tokens: server.TokensConfig{TeamSecret: fb.Config.TeamSecret},
-		Keys:   server.KeysConfig{Path: filepath.Dir(keyDir), EmbeddingDim: fb.Config.Dim},
-	}
-	store := tokens.NewStore()
-	store.LoadDefaultsWithDemoToken()
-	// Replace the demo token with the fixture's token so the test can
-	// authenticate without re-keying every envelope.
-	if fb.Config.Token != "" && fb.Config.Token != tokens.DemoToken {
-		// Inject manually via a minimal hack: load defaults then add user.
-		_, _ = store.AddRole("fixture", []string{"get_public_key", "decrypt_scores", "decrypt_metadata"}, 1000, "10000/60s")
-		// AddToken would generate a new token; we need the fixture's exact
-		// token string. The store has no public "InsertToken" — for tests
-		// we resort to LoadFromFiles via tempfiles.
-		injectFixtureToken(t, store, fb.Config.Token)
-	}
-	audit, _ := server.NewAuditLogger(server.AuditConfig{Mode: ""})
-	return server.NewVault(cfg, store, keys, audit)
-}
-
-func injectFixtureToken(t *testing.T, store *tokens.Store, token string) {
-	t.Helper()
-	dir := t.TempDir()
-	rolesPath := filepath.Join(dir, "roles.yml")
-	tokensPath := filepath.Join(dir, "tokens.yml")
-	if err := os.WriteFile(rolesPath, []byte(`roles:
-  fixture:
-    scope: [get_public_key, decrypt_scores, decrypt_metadata]
-    top_k: 1000
-    rate_limit: 10000/60s
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(tokensPath, []byte(`tokens:
-  - user: fixture
-    token: `+token+`
-    role: fixture
-    issued_at: "2026-01-01"
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.LoadFromFiles(rolesPath, tokensPath); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// ── decrypt_scores via gRPC handler ───────────────────────────────
+const scoresRetiredReason = "DecryptScores RPC retired: score-blob decryption moved into runespace-go-sdk client.Search (vault is a full-key runespace client since b3c95f5); the envector CiphertextScore fixture has no in-repo decoder"
 
 func TestDecryptScoresAgainstFixture(t *testing.T) {
-	fb := loadFixtures(t)
-	v := fixtureVault(t, fb)
-	srv := server.NewVaultGRPC(v)
-
-	totalScores := 0
-	for _, row := range fb.ScoreExp.Score {
-		totalScores += len(row)
-	}
-	resp, err := srv.DecryptScores(context.Background(), &pb.DecryptScoresRequest{
-		Token:            fb.Config.Token,
-		EncryptedBlobB64: fb.ScoresB64,
-		TopK:             int32(totalScores),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetError() != "" {
-		t.Fatalf("error: %s", resp.GetError())
-	}
-
-	expectedFlat := make([]struct {
-		shard int32
-		row   int32
-		score float64
-	}, 0)
-	for i, row := range fb.ScoreExp.Score {
-		shard := int32(i)
-		if i < len(fb.ScoreExp.ShardIdx) {
-			shard = fb.ScoreExp.ShardIdx[i]
-		}
-		for j, s := range row {
-			expectedFlat = append(expectedFlat, struct {
-				shard int32
-				row   int32
-				score float64
-			}{shard, int32(j), s})
-		}
-	}
-	sort.SliceStable(expectedFlat, func(i, j int) bool {
-		return expectedFlat[i].score > expectedFlat[j].score
-	})
-
-	if len(resp.Results) != len(expectedFlat) {
-		t.Fatalf("len(results) = %d, want %d", len(resp.Results), len(expectedFlat))
-	}
-	for i, got := range resp.Results {
-		want := expectedFlat[i]
-		if got.ShardIdx != want.shard || got.RowIdx != want.row {
-			t.Errorf("[%d] shard/row = (%d,%d), want (%d,%d)", i, got.ShardIdx, got.RowIdx, want.shard, want.row)
-		}
-		if math.Abs(got.Score-want.score) > 1e-6 {
-			t.Errorf("[%d] score = %v, want %v", i, got.Score, want.score)
-		}
-	}
+	t.Skip(scoresRetiredReason)
 }
 
 func TestDecryptScoresTopKAgainstFixture(t *testing.T) {
-	fb := loadFixtures(t)
-	v := fixtureVault(t, fb)
-	srv := server.NewVaultGRPC(v)
-
-	allScores := []float64{}
-	for _, row := range fb.ScoreExp.Score {
-		allScores = append(allScores, row...)
-	}
-	sort.Sort(sort.Reverse(sort.Float64Slice(allScores)))
-	topN := 3
-	if len(allScores) < topN {
-		topN = len(allScores)
-	}
-	resp, err := srv.DecryptScores(context.Background(), &pb.DecryptScoresRequest{
-		Token:            fb.Config.Token,
-		EncryptedBlobB64: fb.ScoresB64,
-		TopK:             int32(topN),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resp.Results) != topN {
-		t.Fatalf("len = %d, want %d", len(resp.Results), topN)
-	}
-	for i, got := range resp.Results {
-		if math.Abs(got.Score-allScores[i]) > 1e-6 {
-			t.Errorf("[%d] score = %v, want %v", i, got.Score, allScores[i])
-		}
-	}
-	for i := 1; i < len(resp.Results); i++ {
-		if resp.Results[i].Score > resp.Results[i-1].Score {
-			t.Errorf("results not descending at %d", i)
-		}
-	}
+	t.Skip(scoresRetiredReason)
 }
 
-// ── decrypt_metadata via gRPC handler ─────────────────────────────
+// ── decrypt_metadata pipeline (sealed {a,c} envelope → plaintext) ──
+//
+// The DecryptMetadata RPC is gone too — Search opens each hit's sealed
+// envelope internally (server.openMeta) — but the pipeline is unchanged:
+// {"a": agent_id, "c": ciphertext} envelope, HKDF per-agent DEK from the
+// team secret, AES-256-CTR. The fixture coverage therefore moves down to
+// the public crypto layer that openMeta is built on.
+
+// openFixtureEnvelope opens one sealed {a,c} envelope exactly as the vault
+// does on Search hits: derive the per-agent DEK, decrypt, then JSON-parse
+// (falling back to the raw string, mirroring the handler's tolerance).
+func openFixtureEnvelope(t *testing.T, teamSecret, raw string) any {
+	t.Helper()
+	var env struct {
+		AgentID string `json:"a"`
+		Cipher  string `json:"c"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatalf("parse envelope: %v", err)
+	}
+	dek, err := crypto.DeriveAgentKey(teamSecret, env.AgentID)
+	if err != nil {
+		t.Fatalf("derive agent DEK: %v", err)
+	}
+	pt, err := crypto.DecryptMetadata(env.Cipher, dek)
+	if err != nil {
+		t.Fatalf("decrypt metadata: %v", err)
+	}
+	return decodeAny(t, string(pt))
+}
 
 func TestDecryptMetadataSingleAgainstFixture(t *testing.T) {
 	fb := loadFixtures(t)
-	v := fixtureVault(t, fb)
-	srv := server.NewVaultGRPC(v)
-
 	if len(fb.Envelope) == 0 {
 		t.Skip("no envelopes in fixture")
 	}
-	resp, err := srv.DecryptMetadata(context.Background(), &pb.DecryptMetadataRequest{
-		Token:                 fb.Config.Token,
-		EncryptedMetadataList: []string{fb.Envelope[0]},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetError() != "" {
-		t.Fatalf("error: %s", resp.GetError())
-	}
-	if len(resp.DecryptedMetadata) != 1 {
-		t.Fatalf("len = %d", len(resp.DecryptedMetadata))
-	}
-	got := decodeAny(t, resp.DecryptedMetadata[0])
+	got := openFixtureEnvelope(t, fb.Config.TeamSecret, fb.Envelope[0])
 	want := fb.Expected[0]
 	if !jsonEq(got, want) {
 		t.Errorf("metadata mismatch\n got %#v\nwant %#v", got, want)
@@ -274,24 +136,11 @@ func TestDecryptMetadataSingleAgainstFixture(t *testing.T) {
 
 func TestDecryptMetadataMultipleAgainstFixture(t *testing.T) {
 	fb := loadFixtures(t)
-	v := fixtureVault(t, fb)
-	srv := server.NewVaultGRPC(v)
-
-	resp, err := srv.DecryptMetadata(context.Background(), &pb.DecryptMetadataRequest{
-		Token:                 fb.Config.Token,
-		EncryptedMetadataList: fb.Envelope,
-	})
-	if err != nil {
-		t.Fatal(err)
+	if len(fb.Envelope) != len(fb.Expected) {
+		t.Fatalf("fixture shape: %d envelopes vs %d expected values", len(fb.Envelope), len(fb.Expected))
 	}
-	if resp.GetError() != "" {
-		t.Fatalf("error: %s", resp.GetError())
-	}
-	if len(resp.DecryptedMetadata) != len(fb.Expected) {
-		t.Fatalf("len = %d, want %d", len(resp.DecryptedMetadata), len(fb.Expected))
-	}
-	for i, raw := range resp.DecryptedMetadata {
-		got := decodeAny(t, raw)
+	for i, raw := range fb.Envelope {
+		got := openFixtureEnvelope(t, fb.Config.TeamSecret, raw)
 		if !jsonEq(got, fb.Expected[i]) {
 			t.Errorf("[%d] mismatch\n got %#v\nwant %#v", i, got, fb.Expected[i])
 		}

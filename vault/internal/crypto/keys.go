@@ -132,15 +132,16 @@ type SearchHit struct {
 // Search runs the blind search (plaintext query → decrypted scores → ranked
 // hits with metadata resolved). filterScope is the caller's recall scope (the
 // group tags they may see, plan §5); runespace folds out any item whose tags
-// do not intersect it. NOTE: an empty scope means "filtering off" by the
-// team-based-filter contract — a caller with no memberships is not narrowed to
-// public-only items at this layer (see gap note in the handler).
+// do not intersect it. An empty filterScope is REFUSED: the team-based-filter
+// contract reads no scope as "filtering off" (org-wide visibility), so every
+// caller must pass an explicit scope — a zero-membership caller passes the
+// public-only sentinel (server.publicOnlyScopeSentinel), which matches no
+// real group id and so admits only untagged (public) items.
 func (e *Engine) Search(ctx context.Context, vec []float32, topK int, filterScope ...string) ([]SearchHit, error) {
-	var opts []runespace.SearchOption
-	if len(filterScope) > 0 {
-		opts = append(opts, runespace.WithFilterScope(filterScope...))
+	if len(filterScope) == 0 {
+		return nil, errors.New("crypto: empty recall scope: refusing unfiltered search (callers must pass an explicit scope; zero-membership callers get the public-only sentinel)")
 	}
-	matches, err := e.client.Search(ctx, vec, topK, opts...)
+	matches, err := e.client.Search(ctx, vec, topK, runespace.WithFilterScope(filterScope...))
 	if err != nil {
 		return nil, err
 	}
