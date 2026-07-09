@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -32,6 +33,7 @@ type Config struct {
 	Envector EnvectorConfig `yaml:"envector"`
 	Tokens   TokensConfig   `yaml:"tokens"`
 	Groups   GroupsConfig   `yaml:"groups"`
+	Members  MembersConfig  `yaml:"members"`
 	Audit    AuditConfig    `yaml:"audit"`
 
 	// Source records where this Config was loaded from (resolved absolute
@@ -112,6 +114,53 @@ func (c *Config) GroupsFiles() (groupsPath, membershipsPath string) {
 		membershipsPath = filepath.Join(dir, "memberships.yml")
 	}
 	return groupsPath, membershipsPath
+}
+
+// MembersConfig configures the member registry + invite flow. All fields are
+// optional: the file paths default next to tokens_file (same convention as
+// the group store), the TTL defaults to 30 minutes, and the mail log defaults
+// beside the data files — so configs written before this feature keep working
+// unchanged.
+type MembersConfig struct {
+	MembersFile      string `yaml:"members_file"`       // default: members.yml beside tokens_file
+	InvitesFile      string `yaml:"invites_file"`       // default: invites.yml beside tokens_file
+	InviteTTLMinutes int    `yaml:"invite_ttl_minutes"` // default: 30 (§8.3 wrap TTL, minutes)
+	VaultEndpoint    string `yaml:"vault_endpoint"`     // ridden in the invite mail (conn info)
+	CAPemURL         string `yaml:"ca_pem_url"`
+	CAPemSHA256      string `yaml:"ca_pem_sha256"`
+	MailLogFile      string `yaml:"mail_log_file"` // LogMailer output; default: invite-mail.log
+}
+
+// MembersFiles resolves the member/invite store paths, applying the
+// same-directory-as-tokens default (clone of GroupsFiles).
+func (c *Config) MembersFiles() (membersPath, invitesPath string) {
+	dir := filepath.Dir(c.Tokens.TokensFile)
+	membersPath = c.Members.MembersFile
+	if membersPath == "" {
+		membersPath = filepath.Join(dir, "members.yml")
+	}
+	invitesPath = c.Members.InvitesFile
+	if invitesPath == "" {
+		invitesPath = filepath.Join(dir, "invites.yml")
+	}
+	return membersPath, invitesPath
+}
+
+// InviteTTL returns the wrap TTL, defaulting to 30 minutes when unset.
+func (c *Config) InviteTTL() time.Duration {
+	m := c.Members.InviteTTLMinutes
+	if m <= 0 {
+		m = 30
+	}
+	return time.Duration(m) * time.Minute
+}
+
+// MailLogFile returns the LogMailer output path, defaulting beside tokens_file.
+func (c *Config) MailLogFile() string {
+	if c.Members.MailLogFile != "" {
+		return c.Members.MailLogFile
+	}
+	return filepath.Join(filepath.Dir(c.Tokens.TokensFile), "invite-mail.log")
 }
 
 // AuditConfig.Mode is one of: "", "file", "stdout", "file+stdout".

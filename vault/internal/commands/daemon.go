@@ -10,6 +10,8 @@ import (
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/invites"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/server"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
@@ -68,6 +70,27 @@ func runDaemonStart(ctx context.Context) error {
 	}
 	defer groupStore.Shutdown()
 
+	// Member registry + one-time invite wrap store (design-decisions §6.6/§8.3):
+	// same load-once + debounced-persist pattern as groups/tokens. A malformed
+	// or duplicate-keyed file fails startup on purpose.
+	memberStore := members.NewStore()
+	inviteStore := invites.NewStore()
+	membersPath, invitesPath := cfg.MembersFiles()
+	if err := memberStore.LoadFromFile(membersPath); err != nil {
+		return fmt.Errorf("daemon: load members: %w", err)
+	}
+	defer memberStore.Shutdown()
+	if err := inviteStore.LoadFromFile(invitesPath); err != nil {
+		return fmt.Errorf("daemon: load invites: %w", err)
+	}
+	defer inviteStore.Shutdown()
+	mailer := server.NewLogMailer(cfg.MailLogFile())
+	inviteConn := server.InviteConnInfo{
+		VaultEndpoint: cfg.Members.VaultEndpoint,
+		CAPemURL:      cfg.Members.CAPemURL,
+		CAPemSHA256:   cfg.Members.CAPemSHA256,
+	}
+
 	keyParams := crypto.KeysParams{
 		Root:  cfg.Keys.Path,
 		KeyID: "vault-key",
@@ -106,5 +129,6 @@ func runDaemonStart(ctx context.Context) error {
 		"grpc_addr", fmt.Sprintf("%s:%d", cfg.Server.GRPC.Host, cfg.Server.GRPC.Port),
 		"admin_socket", cfg.Server.Admin.Socket)
 
-	return server.Serve(ctx, v, server.AdminFromConfig)
+	adminFactory := server.NewMemberAdminFactory(memberStore, inviteStore, mailer, inviteConn, cfg.InviteTTL())
+	return server.Serve(ctx, v, adminFactory)
 }

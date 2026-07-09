@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/invites"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
 
@@ -26,7 +28,27 @@ const adminSocketMode = 0o660
 // UDS at v.cfg.Server.Admin.Socket with mode 0660 (umask + chmod
 // belt+suspenders), serves the route table, and returns a closer that
 // gracefully stops the http.Server and unlinks the socket.
+//
+// This variant serves the token/role/group routes only (no member/invite
+// subsystem). daemon.go uses NewMemberAdminFactory instead; this entry point
+// is kept for callers/tests that don't wire members.
 func AdminFromConfig(ctx context.Context, v *Vault) (func(context.Context) error, error) {
+	return adminFromConfig(ctx, v, nil)
+}
+
+// NewMemberAdminFactory returns an AdminFactory that additionally serves the
+// member/invite routes, closing over the two stores + mailer. Threading the
+// subsystem through the factory (rather than storing it on Vault) keeps
+// grpc.go — where the Vault struct lives and an in-flight QA fix sits —
+// untouched by this branch.
+func NewMemberAdminFactory(m *members.Store, i *invites.Store, mailer Mailer, conn InviteConnInfo, ttl time.Duration) AdminFactory {
+	ms := &memberSubsystem{members: m, invites: i, mailer: mailer, conn: conn, ttl: ttl}
+	return func(ctx context.Context, v *Vault) (func(context.Context) error, error) {
+		return adminFromConfig(ctx, v, ms)
+	}
+}
+
+func adminFromConfig(ctx context.Context, v *Vault, ms *memberSubsystem) (func(context.Context) error, error) {
 	cfg := v.Config()
 	socket := cfg.Server.Admin.Socket
 	if socket == "" {
@@ -54,7 +76,7 @@ func AdminFromConfig(ctx context.Context, v *Vault) (func(context.Context) error
 		return nil, fmt.Errorf("admin: chmod socket: %w", err)
 	}
 
-	mux := buildAdminMux(v)
+	mux := buildAdminMux(v, ms)
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -80,7 +102,11 @@ func AdminFromConfig(ctx context.Context, v *Vault) (func(context.Context) error
 // buildAdminMux wires the admin route table. Exposed for tests.
 // Daemon lifecycle (start/stop/restart) is owned by the OS service manager
 // (systemd / launchd) and is intentionally not exposed over the admin socket.
-func buildAdminMux(v *Vault) http.Handler {
+//
+// ms may be nil: the member/invite routes are registered only when a member
+// subsystem is wired (production via NewMemberAdminFactory). token/role/group
+// routes are always served.
+func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -335,6 +361,7 @@ func buildAdminMux(v *Vault) http.Handler {
 			writeGroupError(w, err)
 			return
 		}
+		// TODO(member-invite): auto-trigger invite after register+grant completes (spec §11.1 #13/#18)
 		auditAdminGroup(v, "admin.group.grant", body.Actor)
 		writeJSON(w, http.StatusCreated, m)
 	})
@@ -367,6 +394,11 @@ func buildAdminMux(v *Vault) http.Handler {
 			"message": fmt.Sprintf("Revoked membership of '%s' on group '%s'", body.User, r.PathValue("ref")),
 		})
 	})
+
+	// ── member registry + invite routes (optional subsystem) ───────────
+	if ms != nil {
+		registerMemberRoutes(mux, v, ms)
+	}
 
 	// 404 fallback for routes that didn't match.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
