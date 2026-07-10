@@ -20,7 +20,7 @@ type Invite struct {
 	Email        string `yaml:"email"`         // member email at issue time
 	TokenValue   string `yaml:"token_value"`   // sealed plaintext; "" once consumed
 	Role         string `yaml:"role"`          // token role bound to the invite
-	LeaseID      string `yaml:"lease_id"`       // durable ref for ReportCompromise
+	LeaseID      string `yaml:"lease_id"`      // durable ref for ReportCompromise
 	CreationPath string `yaml:"creation_path"` // wrap-path binding (§8.3)
 	CreatedAt    string `yaml:"created_at"`    // RFC3339 UTC
 	ExpiresAt    string `yaml:"expires_at"`    // RFC3339 UTC
