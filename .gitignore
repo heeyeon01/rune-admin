@@ -122,3 +122,9 @@ tests/fixtures/
 
 # Local dev runtime files (config, socket, keys, pid)
 vault/dev/
+
+# Local dev verification tools (live-test harnesses)
+livetest/
+
+# Korean local docs
+*.ko.md
