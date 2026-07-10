@@ -26,6 +26,10 @@ func TestMemberStatusGateOnDataplane(t *testing.T) {
 
 	reg := members.NewStore()
 	v.SetMemberDirectory(reg)
+	// Fixture for the validator injection (assertions below are unchanged):
+	// with a member registry wired, memberships are keyed by member UUID, so
+	// the groups store carries the member-id contract, as at daemon boot.
+	v.Groups().SetPersonKeyValidator(members.ValidateID)
 
 	// A disabled member whose token was never revoked — exactly the gap the
 	// gate closes (the admin PATCH path revokes; this token bypassed it).
@@ -61,7 +65,7 @@ func TestMemberStatusGateOnDataplane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Groups().Grant("act@corp.com", g.ID, groups.RoleWrite, "local-admin:test"); err != nil {
+	if _, err := v.Groups().Grant(act.ID, g.ID, groups.RoleWrite, "local-admin:test"); err != nil {
 		t.Fatal(err)
 	}
 

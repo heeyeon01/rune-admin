@@ -68,8 +68,8 @@ func (s *Store) LoadFromFile(path string) error {
 		if m.ID == "" {
 			return fmt.Errorf("members file %s: entry %d missing id", path, i)
 		}
-		if !isCanonicalUUID(m.ID) {
-			return fmt.Errorf("members file %s: entry %d id %q is not a canonical UUID", path, i, m.ID)
+		if err := ValidateID(m.ID); err != nil {
+			return fmt.Errorf("members file %s: entry %d: %w", path, i, err)
 		}
 		if err := validateMemberEmail(m.Email); err != nil {
 			return fmt.Errorf("members file %s: entry %d: %w", path, i, err)
@@ -150,6 +150,22 @@ func (s *Store) StatusByEmail(email string) (string, bool) {
 	return m.Status, true
 }
 
+// LookupByEmail returns the immutable member id and status for the member
+// whose email (the unique person key) matches, with ok=false when no registry
+// row exists. It is the ONE registry hit the dataplane makes per
+// token-validated request: the member-status gate consumes status and the
+// groups-judge key resolution consumes id (token email → member UUID), so a
+// bare RLock read and no copy-out, like StatusByEmail.
+func (s *Store) LookupByEmail(email string) (id, status string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.byEmail[email]
+	if !ok {
+		return "", "", false
+	}
+	return m.ID, m.Status, true
+}
+
 // GetByEmail returns a copy of the member with the given email.
 func (s *Store) GetByEmail(email string) (*Member, error) {
 	s.mu.RLock()
@@ -181,8 +197,9 @@ func (s *Store) List() []Member {
 
 // Update applies a partial (PATCH) change to a member's mutable attributes. A
 // nil pointer leaves that field untouched. Email is NOT among the updatable
-// fields — it is fixed at Add() time, because tokens and group memberships are
-// keyed by it, so there is deliberately no way to express an email change here.
+// fields — it is fixed at Add() time, because tokens are keyed by it and it is
+// the join key to the member id (the group-membership key), so there is
+// deliberately no way to express an email change here.
 // All preconditions (status enum + transition) are checked before any mutation,
 // so a rejected field leaves the record fully unchanged.
 func (s *Store) Update(id string, displayName, status *string) (*Member, error) {
@@ -427,6 +444,17 @@ func newMemberID() (string, error) {
 	b[6] = (b[6] & 0x0f) | 0x40 // version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// ValidateID enforces the member-id format contract: a canonical UUIDv4-style
+// 8-4-4-4-12 lowercase-hex string (the shape newMemberID emits). It is a pure
+// format check with no store state, so member deployments can inject it as
+// the groups person-key validator at boot, before any store loads.
+func ValidateID(id string) error {
+	if !isCanonicalUUID(id) {
+		return fmt.Errorf("member id %q is not a canonical UUID", id)
+	}
+	return nil
 }
 
 // isCanonicalUUID reports whether s is a canonical 8-4-4-4-12 lowercase-hex

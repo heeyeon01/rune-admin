@@ -28,12 +28,15 @@ const MaxMessageSize = 256 * 1024 * 1024
 // would be read as "filtering off" and leak the whole org for decryption (Search).
 const publicOnlyScopeSentinel = "__rune_no_access__"
 
-// memberDirectory is the narrow member-registry surface the dataplane
-// member-status gate needs: status lookup by the token's user key (email).
-// *members.Store satisfies it; the local interface keeps the hook optional
-// and injectable for tests.
+// memberDirectory is the narrow member-registry surface the dataplane needs:
+// one lookup by the token's user key (email) that feeds both the
+// member-status gate and the judge-key resolution (email → member UUID), plus
+// the reverse id lookup GetPermissions uses to display member-roles entries
+// as emails. *members.Store satisfies it; the local interface keeps the hook
+// optional and injectable for tests.
 type memberDirectory interface {
-	StatusByEmail(email string) (string, bool)
+	LookupByEmail(email string) (id, status string, ok bool)
+	Get(id string) (*members.Member, error)
 }
 
 // Vault is the runtime container shared by all RPC handlers and the admin UDS
@@ -51,9 +54,11 @@ type Vault struct {
 	// fail-closed, so deletion of ever-captured-into groups stays refused.
 	tagStats groups.TagStatsProvider
 
-	// memberDir backs the dataplane member-status gate (member disable H1).
-	// nil = no gate: tests and deployments without the member subsystem keep
-	// today's behavior. The daemon wires it via SetMemberDirectory.
+	// memberDir backs the dataplane member-status gate (member disable H1)
+	// and the per-request email → member-UUID judge-key resolution. nil = no
+	// gate and no resolution: tests and deployments without the member
+	// subsystem keep today's behavior. The daemon wires it via
+	// SetMemberDirectory.
 	memberDir memberDirectory
 
 	bundleParams crypto.KeysParams
@@ -94,25 +99,53 @@ func (v *Vault) Groups() *groups.Store { return v.groups }
 func (v *Vault) SetTagStats(p groups.TagStatsProvider) { v.tagStats = p }
 
 // SetMemberDirectory injects the member registry into the dataplane
-// member-status gate. The daemon calls this with its *members.Store; left
-// nil, no gate runs (there is no member registry to consult).
+// member-status gate and judge-key resolver. The daemon calls this with its
+// *members.Store; left nil, no gate runs and the judge stays keyed by the
+// token user (there is no member registry to consult).
 func (v *Vault) SetMemberDirectory(d memberDirectory) { v.memberDir = d }
 
-// checkMemberAccess is the dataplane member-status gate: a token whose user
-// resolves to a DISABLED member-registry row is denied. Disabling a member
-// already revokes their token on the admin surface; this gate is defense in
-// depth — it also cuts tokens that bypassed that path (e.g. issued
-// out-of-band via the CLI for a disabled member). A user with no registry
-// row (the owner, CLI service tokens) passes: the registry governs members
-// only. Callers wrap the returned message in codes.PermissionDenied.
-func (v *Vault) checkMemberAccess(user string) error {
+// resolveMemberAccess is the dataplane member-status gate fused with the
+// groups-judge key resolution — ONE registry hit per token-validated request.
+//
+// Gate half (member disable H1): a token whose user resolves to a DISABLED
+// member-registry row is denied. Disabling a member already revokes their
+// token on the admin surface; this gate is defense in depth — it also cuts
+// tokens that bypassed that path (e.g. issued out-of-band via the CLI for a
+// disabled member). Callers wrap the returned message in
+// codes.PermissionDenied.
+//
+// Resolution half: memberships are keyed by the immutable member UUID while
+// tokens keep the email (identity as authenticated), so the judge key is the
+// member id when a registry row exists. A user with no registry row (the
+// owner, demo, CLI service tokens) passes the gate — the registry governs
+// members only — and keeps key=user: on this branch such a key can hold no
+// memberships (the member-UUID person-key validator refuses email keys at
+// load and Grant), so recall falls to the public-only sentinel and capture
+// fails with ErrNoWriteGroup. Fail-closed by construction, no special case.
+//
+// Keyspace guard: a token User is normally an email, but nothing constrains it
+// at mint time — an admin may issue a token with any User string. If a token
+// carries a member's UUID as its User, LookupByEmail misses (the registry is
+// email-keyed) and the raw string would fall through as the judge key; because
+// memberships ARE UUID-keyed, that raw UUID would resolve to the victim
+// member's full scope while skipping the disabled gate (hasRow=false). Refuse a
+// UUID-shaped identity that has no registry row outright: a non-member token has
+// no legitimate reason to be named by a member id.
+func (v *Vault) resolveMemberAccess(user string) (key string, hasRow bool, err error) {
 	if v.memberDir == nil {
-		return nil
+		return user, false, nil
 	}
-	if st, ok := v.memberDir.StatusByEmail(user); ok && st == members.StatusDisabled {
-		return fmt.Errorf("permission denied: member '%s' is disabled", user)
+	id, st, ok := v.memberDir.LookupByEmail(user)
+	if !ok {
+		if members.ValidateID(user) == nil {
+			return "", false, fmt.Errorf("permission denied: token identity must not be a member id")
+		}
+		return user, false, nil
 	}
-	return nil
+	if st == members.StatusDisabled {
+		return "", true, fmt.Errorf("permission denied: member '%s' is disabled", user)
+	}
+	return id, true, nil
 }
 
 // UseEngineTagStats wires the delete guard to the vault's runespace engine
@@ -193,7 +226,7 @@ func (s *VaultGRPC) GetAgentManifest(ctx context.Context, req *pb.GetAgentManife
 		return &pb.GetAgentManifestResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := s.v.checkMemberAccess(username); err != nil {
+	if _, _, err := s.v.resolveMemberAccess(username); err != nil {
 		statusStr = "denied"
 		ed := err.Error()
 		errDetail = &ed
@@ -249,7 +282,8 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		return &pb.InsertResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := s.v.checkMemberAccess(username); err != nil {
+	key, _, err := s.v.resolveMemberAccess(username)
+	if err != nil {
 		statusStr = "denied"
 		ed := err.Error()
 		errDetail = &ed
@@ -259,8 +293,9 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 	// Capture write gate + tag selection in one judge call (plan §5, §6-D6):
 	// tags are the caller's DIRECT write groups (or the validated share_groups
 	// subset). Inherited descendants are never tagged, so a superior's memory
-	// stays out of a subordinate group's recall scope (§0 top priority).
-	tags, err := s.v.groups.CaptureTagSet(user, req.GetShareGroups())
+	// stays out of a subordinate group's recall scope (§0 top priority). The
+	// judge is keyed by the resolved person key (member UUID when registered).
+	tags, err := s.v.groups.CaptureTagSet(key, req.GetShareGroups())
 	if err != nil {
 		st := mapGroupsError(err)
 		statusStr = "denied"
@@ -321,7 +356,8 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		return &pb.SearchResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := s.v.checkMemberAccess(username); err != nil {
+	key, _, err := s.v.resolveMemberAccess(username)
+	if err != nil {
 		statusStr = "denied"
 		ed := err.Error()
 		errDetail = &ed
@@ -329,7 +365,7 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 	}
 
 	// top_k cap migrated to the judge (plan §5: read=10, write and above=50).
-	if limit := s.v.groups.TopKLimit(user); int(topK) > limit {
+	if limit := s.v.groups.TopKLimit(key); int(topK) > limit {
 		statusStr = "denied"
 		msg := fmt.Sprintf("top_k %d exceeds limit %d for your role", topK, limit)
 		errDetail = &msg
@@ -344,7 +380,8 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 
 	// Recall scope = the caller's groups ∪ their recursive descendants,
 	// recomputed per request so a revoke takes effect immediately (plan §5).
-	scope := s.v.groups.RecallScope(user)
+	// Keyed by the resolved person key (member UUID when registered).
+	scope := s.v.groups.RecallScope(key)
 	// fail-OPEN fix (plan §0 sustain): an empty scope (a valid token with no
 	// memberships) is treated by runespace as "filtering off" — it would return
 	// every record for the vault to decrypt (org-wide leak). Substitute a
@@ -392,14 +429,18 @@ func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRe
 		return &pb.GetPermissionsResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := s.v.checkMemberAccess(username); err != nil {
+	key, hasRow, err := s.v.resolveMemberAccess(username)
+	if err != nil {
 		statusStr = "denied"
 		ed := err.Error()
 		errDetail = &ed
 		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
 	}
 
-	view, err := s.v.groups.Permissions(user, req.GetRootGroup())
+	// The tree/memberships come from the judge keyed by the resolved person
+	// key (member UUID when registered); Me below stays the EMAIL — the human
+	// identity from the token.
+	view, err := s.v.groups.Permissions(key, req.GetRootGroup())
 	if err != nil {
 		// An unknown root_group is NOT an error — the judge folds it into an
 		// empty tree, identical to an unreachable group, so the response can
@@ -426,7 +467,10 @@ func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRe
 
 	// member_roles is the org-wide listing — organization admin only (plan
 	// §6-D8, D11): a non-admin request is denied with a reason, never a silent
-	// empty list.
+	// empty list. Admin power is judged at request time as (token email is a
+	// configured org admin) AND (that email has a registered member row): an
+	// unregistered admin email gets no listing. The member-row conjunct only
+	// applies when a registry is wired (always, on this branch).
 	if req.GetIncludeMemberRoles() {
 		if !s.v.groups.IsOrgAdmin(user) {
 			statusStr = "denied"
@@ -434,9 +478,23 @@ func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRe
 			errDetail = &msg
 			return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
 		}
+		if s.v.memberDir != nil && !hasRow {
+			statusStr = "denied"
+			msg := fmt.Sprintf("permission denied: include_member_roles requires the organization admin to be a registered member; '%s' has no member row", user)
+			errDetail = &msg
+			return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
+		}
+		// Membership keys are member UUIDs — map each back to the member
+		// email for display; a key with no member row is shown as-is.
 		for _, mr := range s.v.groups.MemberRoles() {
+			display := mr.User
+			if s.v.memberDir != nil {
+				if m, err := s.v.memberDir.Get(mr.User); err == nil {
+					display = m.Email
+				}
+			}
 			resp.MemberRoles = append(resp.MemberRoles, &pb.MemberRole{
-				User: mr.User, GroupId: mr.GroupID, GroupName: mr.GroupName, Role: string(mr.Role),
+				User: display, GroupId: mr.GroupID, GroupName: mr.GroupName, Role: string(mr.Role),
 			})
 		}
 	}

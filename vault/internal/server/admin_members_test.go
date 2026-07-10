@@ -22,9 +22,12 @@ import (
 )
 
 // memberAdminServer wires a member subsystem over the given vault and returns
-// the test server plus the mail-log path.
+// the test server plus the mail-log path. Like the daemon, it injects the
+// member-UUID person-key contract into the groups store: with a member
+// subsystem wired, memberships are keyed by member id, never by email.
 func memberAdminServer(t *testing.T, v *Vault) (*httptest.Server, string) {
 	t.Helper()
+	v.Groups().SetPersonKeyValidator(members.ValidateID)
 	mailLog := filepath.Join(t.TempDir(), "mail.log")
 	ms := &memberSubsystem{
 		members: members.NewStore(),
@@ -298,15 +301,20 @@ func TestAdminRegisterWithGroupGrantAtomic(t *testing.T) {
 	if m["status"] != "registered" {
 		t.Errorf("status = %v, want registered (invite not yet issued)", m["status"])
 	}
-	// The grant committed: a membership for the member email exists on the group.
+	// The grant committed: a membership keyed by the member UUID (never the
+	// email) exists on the group.
+	memberID := m["id"].(string)
 	found := false
 	for _, ms := range v.Groups().ListMemberships() {
-		if ms.User == "reg@corp.com" && ms.GroupID == g.ID {
+		if ms.User == "reg@corp.com" {
+			t.Errorf("membership keyed by email %q, want member UUID", ms.User)
+		}
+		if ms.User == memberID && ms.GroupID == g.ID {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("no membership for reg@corp.com on group %s", g.ID)
+		t.Errorf("no membership for member id %s (reg@corp.com) on group %s", memberID, g.ID)
 	}
 }
 

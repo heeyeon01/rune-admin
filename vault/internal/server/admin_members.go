@@ -77,7 +77,9 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			return
 		}
 		if body.Group != "" {
-			if _, gerr := v.Groups().Grant(m.Email, body.Group, grantRole, localAdminActor(body.Actor)); gerr != nil {
+			// Memberships are keyed by the immutable member UUID (m.ID), not
+			// the email — the id was just minted by Add above.
+			if _, gerr := v.Groups().Grant(m.ID, body.Group, grantRole, localAdminActor(body.Actor)); gerr != nil {
 				// The transaction did not commit: undo the member.
 				_ = ms.members.Remove(m.ID)
 				ms.members.Flush()
@@ -105,14 +107,16 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// Email is immutable: it is the person's join key, and tokens and group
-		// memberships are keyed by it, so a rename would have to move three
-		// independent ledgers in lockstep — and a display-attribute edit must
-		// never be able to write to the authorization ledger. Renaming a person
-		// is simply not supported. Reject the field outright rather than
-		// special-casing "same value": the contract is "email is not updatable".
+		// Email is immutable: it is the person's join key — tokens are keyed
+		// by it, and the dataplane resolves it to the member UUID the group
+		// memberships are keyed by — so a rename would have to move the
+		// token ledger and the registry join in lockstep, and a
+		// display-attribute edit must never be able to write to the
+		// authorization ledger. Renaming a person is simply not supported.
+		// Reject the field outright rather than special-casing "same value":
+		// the contract is "email is not updatable".
 		if _, ok := raw["email"]; ok {
-			writeError(w, http.StatusBadRequest, "email is immutable: tokens and group memberships are keyed by it, so a member cannot be renamed")
+			writeError(w, http.StatusBadRequest, "email is immutable: tokens are keyed by it and it is the join key to the member id, so a member cannot be renamed")
 			return
 		}
 		displayName, err := optStringField(raw, "display_name")
@@ -143,7 +147,7 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 		// Email is immutable, so there is exactly one address the token could
 		// have been minted under — m.Email. Grants are deliberately KEPT —
 		// restore preserves memberships — and the dataplane member-status gate
-		// (grpc.go checkMemberAccess) backstops any token issued out-of-band
+		// (grpc.go resolveMemberAccess) backstops any token issued out-of-band
 		// while disabled. Run on every PATCH that lands on disabled (not only
 		// the first): re-asserting "disabled ⇒ no token" is idempotent and
 		// self-heals a token slipped in via the CLI.

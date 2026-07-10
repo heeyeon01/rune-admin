@@ -176,10 +176,18 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 		if v.Tokens().RevokeToken(user) {
 			// Token gone = identity gone: drop group memberships in the
 			// same flow so the two YAML stores cannot drift (plan §6-D2).
-			removed := v.Groups().RemoveUser(user)
+			// With a member registry wired, memberships are keyed by the
+			// member UUID — resolve the token email to it; a user with no
+			// member row keeps the raw key, which holds no memberships on
+			// this branch, so the cascade removes nothing.
+			key, ok := memberPersonKey(ms, user)
+			if !ok {
+				key = user
+			}
+			removed := v.Groups().RemoveUser(key)
 			msg := fmt.Sprintf("Revoked token for '%s'", user)
 			if removed > 0 {
-				msg = fmt.Sprintf("%s and removed %d group membership(s)", msg, removed)
+				msg = fmt.Sprintf("%s and removed %d group membership(s) for person key '%s'", msg, removed, key)
 			}
 			writeJSON(w, http.StatusOK, map[string]string{"message": msg})
 			return
@@ -357,7 +365,17 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		m, err := v.Groups().Grant(body.User, r.PathValue("ref"), role, localAdminActor(body.Actor))
+		// The admin surface speaks emails (the human identity); memberships
+		// are keyed by the member UUID, resolved here. A member registry
+		// makes "grants exist only for registered members" enforceable: an
+		// unregistered email is refused, never written.
+		key, ok := memberPersonKey(ms, body.User)
+		if !ok {
+			writeError(w, http.StatusNotFound,
+				fmt.Sprintf("no member registered for email '%s': grants require a registered member", body.User))
+			return
+		}
+		m, err := v.Groups().Grant(key, r.PathValue("ref"), role, localAdminActor(body.Actor))
 		if err != nil {
 			writeGroupError(w, err)
 			return
@@ -380,7 +398,15 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, "Missing required field: user")
 			return
 		}
-		ok, err := v.Groups().Revoke(body.User, r.PathValue("ref"))
+		// Same email → member-UUID resolution as the grant route: an
+		// unregistered email can hold no membership to revoke.
+		key, resolved := memberPersonKey(ms, body.User)
+		if !resolved {
+			writeError(w, http.StatusNotFound,
+				fmt.Sprintf("no member registered for email '%s': grants require a registered member", body.User))
+			return
+		}
+		ok, err := v.Groups().Revoke(key, r.PathValue("ref"))
 		if err != nil {
 			writeGroupError(w, err)
 			return
@@ -407,6 +433,23 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 	})
 
 	return mux
+}
+
+// memberPersonKey resolves an admin-surface user email to the groups person
+// key. With a member subsystem wired (this branch's daemon always wires one,
+// same plumbing as registerMemberRoutes) memberships are keyed by the
+// immutable member UUID, so the email must resolve to a registered member
+// row; ok=false reports that no row exists. Without a subsystem the email
+// itself is the key (core behavior, default email validator).
+func memberPersonKey(ms *memberSubsystem, email string) (string, bool) {
+	if ms == nil {
+		return email, true
+	}
+	m, err := ms.members.GetByEmail(email)
+	if err != nil {
+		return "", false
+	}
+	return m.ID, true
 }
 
 // localAdminActor builds the audit identity for admin-socket mutations

@@ -64,6 +64,12 @@ func runDaemonStart(ctx context.Context) error {
 	// Organization admin(s) — the Owner identity that gates grant/revoke and
 	// the org-wide member-roles listing (plan §5, §6-D8).
 	groupStore.SetOrgAdmins(cfg.Groups.OrgAdmins...)
+	// Member deployments key group memberships by the immutable member UUID,
+	// not the email: inject the member-id contract before the store loads or
+	// serves, so a legacy email-keyed memberships.yml refuses to boot
+	// (greenfield-only, spec appendix B#10). ValidateID is a pure format
+	// check — no ordering dependency on the member-store load below.
+	groupStore.SetPersonKeyValidator(members.ValidateID)
 	groupsPath, membershipsPath := cfg.GroupsFiles()
 	if err := groupStore.LoadFromFiles(groupsPath, membershipsPath); err != nil {
 		return fmt.Errorf("daemon: load groups: %w", err)
@@ -122,9 +128,11 @@ func runDaemonStart(ctx context.Context) error {
 	// Wire the group-delete sole-tag guard to the live engine (plan §6-D7).
 	// Absent this the guard stays fail-closed (refuses deletion).
 	v.UseEngineTagStats()
-	// Wire the dataplane member-status gate to the member registry: a token
-	// whose user is a DISABLED member is denied on the gRPC surface even if
-	// the token itself still validates (defense in depth for member disable).
+	// Wire the dataplane member-status gate + judge-key resolver to the member
+	// registry: a token whose user is a DISABLED member is denied on the gRPC
+	// surface even if the token itself still validates (defense in depth for
+	// member disable), and a registered user's token email resolves to the
+	// member UUID the groups judge is keyed by.
 	v.SetMemberDirectory(memberStore)
 
 	slog.Info("vault: starting daemon",

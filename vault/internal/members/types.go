@@ -7,10 +7,10 @@
 package members
 
 // Member is one human identity. ID is an immutable UUIDv4 assigned at
-// registration; Email is the immutable, unique person key, fixed at Add() time
-// (the groups/tokens stores key their user records off the same address, so it
-// cannot be changed on the member row alone); Status tracks the invite
-// lifecycle.
+// registration — group memberships are keyed by it; Email is the immutable,
+// unique join key, fixed at Add() time (tokens are keyed by the address, and
+// the dataplane resolves it to the ID per request, so it cannot be changed on
+// the member row alone); Status tracks the invite lifecycle.
 type Member struct {
 	ID          string `yaml:"id" json:"id"`                     // immutable UUIDv4
 	Email       string `yaml:"email" json:"email"`               // unique, immutable (set at Add)
