@@ -294,7 +294,7 @@ func (s *Store) CanGrant(actor, targetUser, groupRef string, role Role) error {
 	if !role.Valid() {
 		return fmt.Errorf("invalid group role %q (expected read|write|edit)", string(role))
 	}
-	if err := validateUserEmail(targetUser); err != nil {
+	if err := s.validatePersonKey(targetUser); err != nil {
 		return err
 	}
 	s.mu.RLock()

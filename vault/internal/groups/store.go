@@ -46,6 +46,11 @@ type Store struct {
 	orgAdmins   map[string]bool                   // org admin (Owner) emails — grant authority (plan §5, §6-D8)
 	limits      Limits
 
+	// validatePerson is the pluggable person-key contract; nil means the
+	// default (validateUserEmail). Read without locking — see
+	// SetPersonKeyValidator for the boot-time-only contract.
+	validatePerson PersonKeyValidator
+
 	groupsPath      string
 	membershipsPath string
 
@@ -67,6 +72,30 @@ func NewStore() *Store {
 		limits:      DefaultLimits(),
 		now:         func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// PersonKeyValidator checks a person key (the membership / judge user
+// key) before it enters the store. The store treats the key as opaque:
+// core deployments keep the default email contract, member deployments
+// inject a member-UUID validator instead.
+type PersonKeyValidator func(key string) error
+
+// SetPersonKeyValidator replaces the person-key contract; nil restores
+// the default (validateUserEmail). It must be called at boot, before
+// LoadFromFiles and before any Grant/judge traffic — the validator is
+// read without locking, so swapping it concurrently with use is unsafe.
+func (s *Store) SetPersonKeyValidator(v PersonKeyValidator) {
+	s.validatePerson = v
+}
+
+// validatePersonKey routes every person-key check (load, Grant,
+// CanGrant) through the injected validator, defaulting to the email
+// contract.
+func (s *Store) validatePersonKey(key string) error {
+	if s.validatePerson != nil {
+		return s.validatePerson(key)
+	}
+	return validateUserEmail(key)
 }
 
 // SetOrgAdmins declares the organization admin(s) — the Owner identity
@@ -175,7 +204,7 @@ func (s *Store) LoadFromFiles(groupsPath, membershipsPath string) error {
 			if m.GroupID == "" {
 				return fmt.Errorf("memberships file %s: entry %d missing group_id", membershipsPath, i)
 			}
-			if err := validateUserEmail(m.User); err != nil {
+			if err := s.validatePersonKey(m.User); err != nil {
 				return fmt.Errorf("memberships file %s: entry %d: %w", membershipsPath, i, err)
 			}
 			if !m.Role.Valid() {
@@ -253,8 +282,10 @@ func (s *Store) ResolveGroup(ref string) (Group, error) {
 	return *g, nil
 }
 
-// validateUserEmail enforces the person-key contract: the membership /
-// token key is an email (plan §0, D2 — "사람 이름표 = 이메일"). The check
+// validateUserEmail is the DEFAULT person-key contract: the membership /
+// token key is an email (plan §0, D2 — "사람 이름표 = 이메일"). Member
+// deployments inject a member-UUID validator via SetPersonKeyValidator
+// instead — the store treats the key as opaque either way. The check
 // is deliberately lightweight (non-empty, a single interior '@', no
 // spaces) — full RFC validation is not the vault's job.
 func validateUserEmail(user string) error {
@@ -416,7 +447,7 @@ func (s *Store) DeleteGroup(ref string, stats TagStatsProvider) (Group, error) {
 // an operator surface with full power + audit (plan §6-D8, layer 1);
 // grantedBy carries the audit identity ("local-admin:<actor>").
 func (s *Store) Grant(user, groupRef string, role Role, grantedBy string) (Membership, error) {
-	if err := validateUserEmail(user); err != nil {
+	if err := s.validatePersonKey(user); err != nil {
 		return Membership{}, err
 	}
 	if !role.Valid() {

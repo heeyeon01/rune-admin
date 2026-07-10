@@ -340,6 +340,108 @@ func TestDeleteGroupUpdatesParentChildren(t *testing.T) {
 	}
 }
 
+// fakeMemberKeyValidator stands in for the member-UUID validator that
+// member deployments inject at boot. It is defined here on purpose —
+// the groups package (and its tests) must not import members; the store
+// only ever sees an opaque key plus a validator.
+func fakeMemberKeyValidator(key string) error {
+	if !strings.HasPrefix(key, "member-") {
+		return fmt.Errorf("person key %q is not a member key", key)
+	}
+	return nil
+}
+
+// TestPersonKeyValidatorDefault pins the default contract in BOTH
+// directions: an email passes and a member UUID fails, on Grant and on
+// the CanGrant judge alike. Core deployments rely on this staying
+// unchanged (the validator seam exists for the member-invite branch).
+func TestPersonKeyValidatorDefault(t *testing.T) {
+	const memberUUID = "6f1d0e3a-1b2c-4d5e-8f90-a1b2c3d4e5f6"
+	s := NewStore()
+	g, _ := s.CreateGroup("hq", "")
+	if _, err := s.Grant("alice@corp.com", g.ID, RoleRead, "x"); err != nil {
+		t.Errorf("default validator rejected an email: %v", err)
+	}
+	if _, err := s.Grant(memberUUID, g.ID, RoleRead, "x"); err == nil {
+		t.Error("default validator accepted a member UUID (key must be an email)")
+	}
+	s.SetOrgAdmins("owner@corp.com")
+	if err := s.CanGrant("owner@corp.com", "bob@corp.com", g.ID, RoleRead); err != nil {
+		t.Errorf("CanGrant on an email target = %v, want nil", err)
+	}
+	if err := s.CanGrant("owner@corp.com", memberUUID, g.ID, RoleRead); err == nil {
+		t.Error("CanGrant accepted a member UUID target under the default validator")
+	}
+}
+
+// TestPersonKeyValidatorInjected — with an injected validator the store
+// accepts exactly what the validator accepts and refuses what it
+// refuses; SetPersonKeyValidator(nil) restores the email default.
+func TestPersonKeyValidatorInjected(t *testing.T) {
+	s := NewStore()
+	s.SetPersonKeyValidator(fakeMemberKeyValidator)
+	g, _ := s.CreateGroup("hq", "")
+	if _, err := s.Grant("member-42", g.ID, RoleRead, "x"); err != nil {
+		t.Errorf("injected validator rejected its own key: %v", err)
+	}
+	if _, err := s.Grant("alice@corp.com", g.ID, RoleRead, "x"); err == nil {
+		t.Error("injected validator should refuse an email key")
+	}
+	s.SetOrgAdmins("owner@corp.com")
+	if err := s.CanGrant("owner@corp.com", "member-42", g.ID, RoleRead); err != nil {
+		t.Errorf("CanGrant with injected validator = %v, want nil", err)
+	}
+	if err := s.CanGrant("owner@corp.com", "bob@corp.com", g.ID, RoleRead); err == nil {
+		t.Error("CanGrant should refuse an email target under the injected validator")
+	}
+
+	// nil restores the default contract, both directions again.
+	s.SetPersonKeyValidator(nil)
+	if _, err := s.Grant("alice@corp.com", g.ID, RoleWrite, "x"); err != nil {
+		t.Errorf("default not restored — email rejected: %v", err)
+	}
+	if _, err := s.Grant("member-43", g.ID, RoleWrite, "x"); err == nil {
+		t.Error("default not restored — member key still accepted")
+	}
+}
+
+// TestLoadFromFilesUsesPersonKeyValidator — the load-time check runs
+// through the same validator: a row the active validator refuses fails
+// the load (daemon does not boot — greenfield-only, spec appendix B#10),
+// a row it accepts loads.
+func TestLoadFromFilesUsesPersonKeyValidator(t *testing.T) {
+	dir := t.TempDir()
+	gp := filepath.Join(dir, "groups.yml")
+	writeFile(t, gp, "groups:\n  - id: aaaa\n    name: a\n    created_at: \"2026-07-06T00:00:00Z\"\n")
+	memberRow := filepath.Join(dir, "m-member.yml")
+	writeFile(t, memberRow, "memberships:\n  - user: member-42\n    group_id: aaaa\n    role: read\n    granted_by: x\n    granted_at: \"2026-07-06T00:00:00Z\"\n")
+	emailRow := filepath.Join(dir, "m-email.yml")
+	writeFile(t, emailRow, "memberships:\n  - user: alice@corp.com\n    group_id: aaaa\n    role: read\n    granted_by: x\n    granted_at: \"2026-07-06T00:00:00Z\"\n")
+
+	// Default (email) contract: refuses the member-key row, loads the email row.
+	if err := NewStore().LoadFromFiles(gp, memberRow); err == nil {
+		t.Error("default validator should refuse a member-key row (load must fail)")
+	}
+	if err := NewStore().LoadFromFiles(gp, emailRow); err != nil {
+		t.Errorf("default validator should load the email row: %v", err)
+	}
+
+	// Injected contract: mirror image.
+	s := NewStore()
+	s.SetPersonKeyValidator(fakeMemberKeyValidator)
+	if err := s.LoadFromFiles(gp, memberRow); err != nil {
+		t.Fatalf("injected validator should load the member-key row: %v", err)
+	}
+	if ms := s.ListMemberships(); len(ms) != 1 || ms[0].User != "member-42" {
+		t.Errorf("memberships = %+v, want only member-42", ms)
+	}
+	s2 := NewStore()
+	s2.SetPersonKeyValidator(fakeMemberKeyValidator)
+	if err := s2.LoadFromFiles(gp, emailRow); err == nil {
+		t.Error("injected validator should refuse an email row (load must fail)")
+	}
+}
+
 func TestParseRole(t *testing.T) {
 	for _, good := range []string{"read", "write", "edit"} {
 		if _, err := ParseRole(good); err != nil {
