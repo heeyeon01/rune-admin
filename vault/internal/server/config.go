@@ -118,13 +118,13 @@ func (c *Config) GroupsFiles() (groupsPath, membershipsPath string) {
 
 // MembersConfig configures the member registry + invite flow. All fields are
 // optional: the file paths default next to tokens_file (same convention as
-// the group store), the TTL defaults to 30 minutes, and the mail log defaults
+// the group store), the TTL defaults to 24 hours, and the mail log defaults
 // beside the data files — so configs written before this feature keep working
 // unchanged.
 type MembersConfig struct {
 	MembersFile      string `yaml:"members_file"`       // default: members.yml beside tokens_file
 	InvitesFile      string `yaml:"invites_file"`       // default: invites.yml beside tokens_file
-	InviteTTLMinutes int    `yaml:"invite_ttl_minutes"` // default: 30 (§8.3 wrap TTL, minutes)
+	InviteTTLMinutes int    `yaml:"invite_ttl_minutes"` // default: 1440 = 24h (§8.3 wrap TTL as revised 2026-07-13: console UX policy adopted, residual risk offset by revoke/rotate)
 	VaultEndpoint    string `yaml:"vault_endpoint"`     // ridden in the invite mail (conn info)
 	CAPemURL         string `yaml:"ca_pem_url"`
 	CAPemSHA256      string `yaml:"ca_pem_sha256"`
@@ -146,11 +146,14 @@ func (c *Config) MembersFiles() (membersPath, invitesPath string) {
 	return membersPath, invitesPath
 }
 
-// InviteTTL returns the wrap TTL, defaulting to 30 minutes when unset.
+// InviteTTL returns the wrap TTL, defaulting to 24 hours when unset — the
+// invite-code lifetime the console UX promises ("valid for 24 hours from
+// issue", §8.3 [high] as revised 2026-07-13; per-request override stays
+// available via the invite endpoint's ttl_minutes).
 func (c *Config) InviteTTL() time.Duration {
 	m := c.Members.InviteTTLMinutes
 	if m <= 0 {
-		m = 30
+		m = 1440
 	}
 	return time.Duration(m) * time.Minute
 }
