@@ -126,6 +126,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			User        string `json:"user"`
 			Role        string `json:"role"`
 			ExpiresDays *int   `json:"expires_days"`
+			Actor       string `json:"actor"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -140,6 +141,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditAdminToken(v, "admin.token.issue", body.Actor, body.User)
 		writeJSON(w, http.StatusCreated, tokenJSON(tok))
 	})
 
@@ -150,6 +152,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditAdminToken(v, "admin.token.rotate", r.URL.Query().Get("actor"), user)
 		writeJSON(w, http.StatusOK, tokenJSON(tok))
 	})
 
@@ -165,6 +168,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 				"user": t.User, "token": t.Token, "role": t.Role,
 			})
 		}
+		auditAdminToken(v, "admin.token.rotate_all", r.URL.Query().Get("actor"), fmt.Sprintf("%d tokens", len(toks)))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"rotated": len(toks),
 			"tokens":  entries,
@@ -185,6 +189,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 				key = user
 			}
 			removed := v.Groups().RemoveUser(key)
+			auditAdminToken(v, "admin.token.revoke", r.URL.Query().Get("actor"), user)
 			msg := fmt.Sprintf("Revoked token for '%s'", user)
 			if removed > 0 {
 				msg = fmt.Sprintf("%s and removed %d group membership(s) for person key '%s'", msg, removed, key)
@@ -460,6 +465,25 @@ func localAdminActor(actor string) string {
 		actor = "unknown"
 	}
 	return "local-admin:" + actor
+}
+
+// auditAdminToken emits an audit entry for a token-lifecycle mutation over
+// the admin socket (sibling of auditAdminGroup/auditAdminMember; methods
+// admin.token.issue|rotate|rotate_all|revoke). target is the user whose
+// credential changed — the subject an auditor asks about first — while the
+// UserID column stays "who acted".
+func auditAdminToken(v *Vault, method, actor, target string) {
+	if v.audit == nil || !v.audit.Enabled() {
+		return
+	}
+	v.audit.Log(AuditEntry{
+		Timestamp: nowUTCISO(),
+		UserID:    localAdminActor(actor),
+		Method:    method,
+		Status:    "success",
+		SourceIP:  "admin-uds",
+		Target:    target,
+	})
 }
 
 // auditAdminGroup emits an audit entry for a group mutation performed

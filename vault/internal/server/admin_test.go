@@ -122,6 +122,88 @@ func TestAdminIssueListRevoke(t *testing.T) {
 	}
 }
 
+// TestAdminTokenLifecycleAudited: issue/rotate/rotate_all/revoke must each
+// leave an audit entry naming the operation (method), who acted (user_id),
+// and whose credential changed (target) — the credential lifecycle is the
+// first thing an auditor asks about.
+func TestAdminTokenLifecycleAudited(t *testing.T) {
+	v := newAdminTestVault(t)
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	audit, err := NewAuditLogger(AuditConfig{Mode: "file", Path: logPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { audit.Close() })
+	v.audit = audit
+	ts := httptest.NewServer(buildAdminMux(v, nil))
+	t.Cleanup(ts.Close)
+
+	do := func(req *http.Request, wantStatus int, label string) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s status = %d, want %d", label, resp.StatusCode, wantStatus)
+		}
+	}
+
+	issue, _ := http.NewRequest("POST", ts.URL+"/tokens",
+		bytes.NewReader([]byte(`{"user":"alice","role":"member","actor":"boss@x.io"}`)))
+	issue.Header.Set("Content-Type", "application/json")
+	do(issue, http.StatusCreated, "issue")
+	rotate, _ := http.NewRequest("POST", ts.URL+"/tokens/alice/rotate?actor=boss@x.io", nil)
+	do(rotate, http.StatusOK, "rotate")
+	rotateAll, _ := http.NewRequest("POST", ts.URL+"/tokens/_rotate_all?actor=boss@x.io", nil)
+	do(rotateAll, http.StatusOK, "rotate_all")
+	revoke, _ := http.NewRequest("DELETE", ts.URL+"/tokens/alice?actor=boss@x.io", nil)
+	do(revoke, http.StatusOK, "revoke")
+
+	audit.Close() // flush before reading
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]AuditEntry{} // method → entry
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		got[e.Method] = e
+	}
+	for method, target := range map[string]string{
+		"admin.token.issue":  "alice",
+		"admin.token.rotate": "alice",
+		"admin.token.revoke": "alice",
+	} {
+		e, ok := got[method]
+		if !ok {
+			t.Errorf("no audit entry for %s (got %v)", method, keysOf(got))
+			continue
+		}
+		if e.Target != target {
+			t.Errorf("%s target = %q, want %q", method, e.Target, target)
+		}
+		if e.UserID != "local-admin:boss@x.io" {
+			t.Errorf("%s user_id = %q, want local-admin:<actor>", method, e.UserID)
+		}
+	}
+	if _, ok := got["admin.token.rotate_all"]; !ok {
+		t.Errorf("no audit entry for admin.token.rotate_all (got %v)", keysOf(got))
+	}
+}
+
+func keysOf(m map[string]AuditEntry) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
 func TestAdminIssueMissingFields(t *testing.T) {
 	ts, _ := adminTestServer(t)
 	resp, err := http.Post(ts.URL+"/tokens", "application/json", bytes.NewReader([]byte(`{}`)))

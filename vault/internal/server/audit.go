@@ -50,6 +50,10 @@ type AuditEntry struct {
 	SourceIP    string  `json:"source_ip"`
 	LatencyMs   float64 `json:"latency_ms"`
 	Error       *string `json:"error,omitempty"`
+	// Target names the entity an admin mutation acted ON (e.g. the user whose
+	// token was issued/rotated/revoked), as opposed to UserID — who acted.
+	// Empty for dataplane entries and for admin ops predating the field.
+	Target string `json:"target,omitempty"`
 }
 
 // AuditLogger writes structured audit entries. Closed loggers are no-ops.
