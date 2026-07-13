@@ -206,6 +206,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			Scope     []string `json:"scope"`
 			TopK      *int     `json:"top_k"`
 			RateLimit string   `json:"rate_limit"`
+			Actor     string   `json:"actor"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -220,6 +221,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditAdmin(v, "admin.role.create", body.Actor, role.Name)
 		writeJSON(w, http.StatusCreated, roleJSON(role))
 	})
 
@@ -264,6 +266,11 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		actor := ""
+		if av, ok := raw["actor"]; ok {
+			_ = json.Unmarshal(av, &actor)
+		}
+		auditAdmin(v, "admin.role.update", actor, name)
 		writeJSON(w, http.StatusOK, roleJSON(role))
 	})
 
@@ -273,6 +280,7 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditAdmin(v, "admin.role.delete", r.URL.Query().Get("actor"), name)
 		writeJSON(w, http.StatusOK, map[string]string{
 			"message": fmt.Sprintf("Deleted role '%s'", name),
 		})

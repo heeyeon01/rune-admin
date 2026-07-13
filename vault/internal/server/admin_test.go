@@ -230,6 +230,72 @@ func TestAdminRevokeNotFound(t *testing.T) {
 	}
 }
 
+// TestAdminRoleLifecycleAudited: create/update/delete on /roles must each leave
+// an audit entry. A role defines a token's scope and ceilings, so a role
+// mutation IS a permission-policy change — the exact thing an auditor must be
+// able to reconstruct. Mirrors TestAdminTokenLifecycleAudited.
+func TestAdminRoleLifecycleAudited(t *testing.T) {
+	v := newAdminTestVault(t)
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	audit, err := NewAuditLogger(AuditConfig{Mode: "file", Path: logPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { audit.Close() })
+	v.audit = audit
+	ts := httptest.NewServer(buildAdminMux(v, nil))
+	t.Cleanup(ts.Close)
+
+	do := func(req *http.Request, wantStatus int, label string) {
+		t.Helper()
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s status = %d, want %d", label, resp.StatusCode, wantStatus)
+		}
+	}
+
+	create, _ := http.NewRequest("POST", ts.URL+"/roles",
+		bytes.NewReader([]byte(`{"name":"auditor","scope":["get_public_key"],"top_k":3,"rate_limit":"10/60s","actor":"boss@x.io"}`)))
+	do(create, http.StatusCreated, "create")
+	update, _ := http.NewRequest("PUT", ts.URL+"/roles/auditor",
+		bytes.NewReader([]byte(`{"top_k":5,"actor":"boss@x.io"}`)))
+	do(update, http.StatusOK, "update")
+	del, _ := http.NewRequest("DELETE", ts.URL+"/roles/auditor?actor=boss@x.io", nil)
+	do(del, http.StatusOK, "delete")
+
+	audit.Close() // flush before reading
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]AuditEntry{} // method → entry
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		got[e.Method] = e
+	}
+	for _, method := range []string{"admin.role.create", "admin.role.update", "admin.role.delete"} {
+		e, ok := got[method]
+		if !ok {
+			t.Errorf("no audit entry for %s (got %v)", method, keysOf(got))
+			continue
+		}
+		if e.Target != "auditor" {
+			t.Errorf("%s target = %q, want %q", method, e.Target, "auditor")
+		}
+		if e.UserID != "local-admin:boss@x.io" {
+			t.Errorf("%s user_id = %q, want local-admin:<actor>", method, e.UserID)
+		}
+	}
+}
+
 func TestAdminCreateRoleAndDelete(t *testing.T) {
 	ts, _ := adminTestServer(t)
 	body := bytes.NewReader([]byte(`{"name":"researcher","scope":["get_public_key"],"top_k":3,"rate_limit":"10/60s"}`))
