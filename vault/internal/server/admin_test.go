@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
@@ -249,6 +250,87 @@ func TestAdminCreateRoleAndDelete(t *testing.T) {
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Errorf("delete status = %d", resp2.StatusCode)
+	}
+}
+
+// deleteTestGroup creates a group over the admin API and returns its id.
+func deleteTestGroup(t *testing.T, ts *httptest.Server, name string) string {
+	t.Helper()
+	resp, err := http.Post(ts.URL+"/groups", "application/json",
+		bytes.NewReader([]byte(`{"name":"`+name+`"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create group status = %d", resp.StatusCode)
+	}
+	var g struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&g); err != nil {
+		t.Fatal(err)
+	}
+	return g.ID
+}
+
+// TestAdminDeleteGroupPurgesTag: a successful group delete must hand the dead
+// group's id (its tag) to the engine's PurgeTag sweep and report the outcome
+// in the response, without affecting the delete result.
+func TestAdminDeleteGroupPurgesTag(t *testing.T) {
+	ts, v := adminTestServer(t)
+	fe := &fakeEngine{purgeRes: crypto.PurgeResult{Purged: 3}}
+	v.engine = fe
+	v.UseEngineTagStats() // fake stats report no sole-tag records: guard passes
+
+	id := deleteTestGroup(t, ts, "purge-me")
+	req, _ := http.NewRequest("DELETE", ts.URL+"/groups/purge-me", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d", resp.StatusCode)
+	}
+	if fe.purgedTag != id {
+		t.Errorf("PurgeTag got tag %q, want group id %q", fe.purgedTag, id)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body["tag_cleanup"], "removed from 3 items") {
+		t.Errorf("tag_cleanup = %q, want purge count report", body["tag_cleanup"])
+	}
+}
+
+// TestAdminDeleteGroupPurgeUnsupportedIsBenign: while the runespace bulk
+// tag-removal RPC has not shipped, PurgeTag returns ErrPurgeTagUnsupported —
+// the delete must still succeed and the response must say the sweep was
+// skipped.
+func TestAdminDeleteGroupPurgeUnsupportedIsBenign(t *testing.T) {
+	ts, v := adminTestServer(t)
+	fe := &fakeEngine{purgeErr: crypto.ErrPurgeTagUnsupported}
+	v.engine = fe
+	v.UseEngineTagStats()
+
+	deleteTestGroup(t, ts, "purge-later")
+	req, _ := http.NewRequest("DELETE", ts.URL+"/groups/purge-later", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d", resp.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body["tag_cleanup"], "not yet available") {
+		t.Errorf("tag_cleanup = %q, want unsupported-skip report", body["tag_cleanup"])
 	}
 }
 

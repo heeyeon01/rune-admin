@@ -15,6 +15,11 @@ import (
 type fakeEngine struct {
 	called   bool
 	gotScope []string
+
+	// PurgeTag observation/knobs (group-delete tag cleanup tests).
+	purgedTag string
+	purgeRes  crypto.PurgeResult
+	purgeErr  error
 }
 
 func (f *fakeEngine) Insert(_ context.Context, _ []float32, _ string, _ ...string) (string, error) {
@@ -29,6 +34,11 @@ func (f *fakeEngine) Search(_ context.Context, _ []float32, _ int, filterScope .
 
 func (f *fakeEngine) GetTagStats(_ context.Context, _ []string) ([]crypto.TagStat, error) {
 	return nil, nil
+}
+
+func (f *fakeEngine) PurgeTag(_ context.Context, tag string) (crypto.PurgeResult, error) {
+	f.purgedTag = tag
+	return f.purgeRes, f.purgeErr
 }
 
 func (f *fakeEngine) Close() error { return nil }

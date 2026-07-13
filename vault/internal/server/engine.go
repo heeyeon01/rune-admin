@@ -15,5 +15,6 @@ type vaultEngine interface {
 	Insert(ctx context.Context, vec []float32, sealedMeta string, filterTags ...string) (string, error)
 	Search(ctx context.Context, vec []float32, topK int, filterScope ...string) ([]crypto.SearchHit, error)
 	GetTagStats(ctx context.Context, tags []string) ([]crypto.TagStat, error)
+	PurgeTag(ctx context.Context, tag string) (crypto.PurgeResult, error)
 	Close() error
 }

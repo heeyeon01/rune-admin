@@ -5,7 +5,7 @@ go 1.26.4
 require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.11-20260415201107-50325440f8f2.1
 	buf.build/go/protovalidate v1.2.0
-	github.com/jh-lee-cryptolab/runespace-go-sdk v0.0.0
+	github.com/CryptoLabInc/runespace-sdk v0.0.0
 	github.com/spf13/cobra v1.8.1
 	golang.org/x/crypto v0.47.0
 	google.golang.org/grpc v1.80.0
@@ -30,4 +30,4 @@ require (
 )
 
 // Local runespace SDK (integration test) — replaces envector-go-sdk.
-replace github.com/jh-lee-cryptolab/runespace-go-sdk => ../../runespace-go-sdk
+replace github.com/CryptoLabInc/runespace-sdk => ../../runespace-go-sdk

@@ -345,11 +345,16 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 			writeGroupError(w, err)
 			return
 		}
+		// Best-effort: sweep the dead group's tag off remaining multi-tag
+		// items. The group is already gone, so cleanup outcomes are reported,
+		// never turned into a delete failure.
+		cleanup := v.PurgeGroupTag(r.Context(), g.ID, actor)
 		// Name + immutable id: the group is gone and its name may be reused,
 		// so the id is what disambiguates the entry later.
 		auditAdmin(v, "admin.group.delete", actor, fmt.Sprintf("%s (%s)", g.Name, g.ID))
 		writeJSON(w, http.StatusOK, map[string]string{
-			"message": fmt.Sprintf("Deleted group '%s' (%s)", g.Name, g.ID),
+			"message":     fmt.Sprintf("Deleted group '%s' (%s)", g.Name, g.ID),
+			"tag_cleanup": cleanup,
 		})
 	})
 

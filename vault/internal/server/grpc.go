@@ -176,6 +176,52 @@ func (a engineTagStats) GetTagStats(tags []string) (map[string]groups.TagStat, e
 // TagStats returns the current provider (nil = fail-closed delete guard).
 func (v *Vault) TagStats() groups.TagStatsProvider { return v.tagStats }
 
+// PurgeGroupTag best-effort sweeps a just-deleted group's tag off the items
+// that still carry it next to other tags (crypto.Engine.PurgeTag, the
+// cleanup companion of the sole-tag guard). It runs AFTER the group is gone:
+// a failure here leaves only a dead UUID on multi-tag items — inert cruft
+// that can never match a scope again — so the outcome is audited and
+// reported in the returned status string, never propagated as a delete
+// failure.
+func (v *Vault) PurgeGroupTag(ctx context.Context, tag, actor string) string {
+	status, detail := "success", ""
+	if v.engine == nil {
+		status, detail = "skipped", "tag cleanup skipped: no runespace engine attached"
+	} else if res, err := v.engine.PurgeTag(ctx, tag); errors.Is(err, crypto.ErrPurgeTagUnsupported) {
+		status, detail = "skipped", "tag cleanup skipped: runespace bulk tag removal not yet available (dead tag left as inert cruft)"
+	} else if err != nil {
+		status, detail = "failed", fmt.Sprintf("tag cleanup failed: %v", err)
+	} else if res.SkippedSole > 0 {
+		// A capture raced the delete and landed sole-tag items after the
+		// guard passed; those records are now unreachable. Surface it —
+		// hiding it is how data quietly disappears.
+		status, detail = "partial", fmt.Sprintf("tag cleanup: removed from %d items, but %d sole-tag items were skipped and are now unreachable", res.Purged, res.SkippedSole)
+	} else {
+		detail = fmt.Sprintf("tag cleanup: removed from %d items", res.Purged)
+	}
+	v.auditTagCleanup(actor, status, detail)
+	return detail
+}
+
+// auditTagCleanup records the post-delete tag sweep outcome as its own audit
+// event so a skipped or failed cleanup stays visible after the fact.
+func (v *Vault) auditTagCleanup(actor, status, detail string) {
+	if v.audit == nil || !v.audit.Enabled() {
+		return
+	}
+	entry := AuditEntry{
+		Timestamp: nowUTCISO(),
+		UserID:    localAdminActor(actor),
+		Method:    "admin.group.tag_cleanup",
+		Status:    status,
+		SourceIP:  "admin-uds",
+	}
+	if status != "success" {
+		entry.Error = &detail
+	}
+	v.audit.Log(entry)
+}
+
 // Config exposes the resolved config.
 func (v *Vault) Config() *Config { return v.cfg }
 

@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	runespace "github.com/jh-lee-cryptolab/runespace-go-sdk"
+	runespace "github.com/CryptoLabInc/runespace-sdk"
 )
 
 // KeysParams names the on-disk key bundle and FHE dimension.
@@ -141,7 +141,7 @@ func (e *Engine) Search(ctx context.Context, vec []float32, topK int, filterScop
 	if len(filterScope) == 0 {
 		return nil, errors.New("crypto: empty recall scope: refusing unfiltered search (callers must pass an explicit scope; zero-membership callers get the public-only sentinel)")
 	}
-	matches, err := e.client.Search(ctx, vec, topK, runespace.WithFilterScope(filterScope...))
+	matches, err := e.client.Search(ctx, vec, topK, runespace.WithScope(filterScope...))
 	if err != nil {
 		return nil, err
 	}
@@ -161,19 +161,58 @@ type TagStat struct {
 	Sole  int64
 }
 
+// ErrTagStatsUnsupported reports that the connected runespace/SDK line does
+// not expose the GetTagStats RPC. The group-delete guard is fail-closed, so
+// callers surface this as "deletion refused: cannot verify sole-tag records".
+var ErrTagStatsUnsupported = errors.New("crypto: runespace GetTagStats RPC is not available in this SDK/server version; group deletion stays refused until it ships")
+
 // GetTagStats asks runespace for per-tag item counts (manifest scan). It
 // backs the group-delete sole-tag guard; the vault is the sole caller
 // (plan §6-D7, §12-5 network-isolation premise).
-func (e *Engine) GetTagStats(ctx context.Context, tags []string) ([]TagStat, error) {
-	stats, err := e.client.GetTagStats(ctx, tags)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]TagStat, len(stats))
-	for i, s := range stats {
-		out[i] = TagStat{Tag: s.Tag, Total: s.TotalItems, Sole: s.SoleTagItems}
-	}
-	return out, nil
+//
+// The runespace main line does not (yet) expose this RPC — it existed only on
+// the feat/team-filter-mechanism / feat/rbac-proto-sync pair — so this build
+// returns ErrTagStatsUnsupported unconditionally and the guard refuses every
+// delete of an ever-captured-into group. Swap the body back to
+// e.client.GetTagStats(ctx, tags) once the RPC lands upstream.
+func (e *Engine) GetTagStats(_ context.Context, _ []string) ([]TagStat, error) {
+	return nil, ErrTagStatsUnsupported
+}
+
+// PurgeResult summarizes a PurgeTag run: Purged counts items the tag was
+// removed from; SkippedSole counts items left untouched because the tag was
+// their ONLY tag (stripping it would flip them to public — visible to every
+// scope — so the server must never do that).
+type PurgeResult struct {
+	Purged      int64
+	SkippedSole int64
+}
+
+// ErrPurgeTagUnsupported reports that the connected runespace/SDK line has no
+// bulk tag-removal call yet. Callers treat it as a benign skip: a dead group
+// UUID left on multi-tag items can never match any recall scope again (group
+// IDs are never reissued), so the leftover tag is invisible cruft, not a leak.
+var ErrPurgeTagUnsupported = errors.New("crypto: runespace bulk tag removal is not available in this SDK/server version; the deleted group's tag stays on its remaining multi-tag items as inert cruft")
+
+// PurgeTag removes a deleted group's tag from every live item that carries it
+// alongside other tags. It is the post-delete cleanup companion of the
+// sole-tag guard (plan §6-D7): the guard refuses deletion while sole-tag
+// records exist; PurgeTag then sweeps the dead UUID off the multi-tag items.
+//
+// Expected upstream contract (bulk tag removal by tag value, announced but
+// not yet shipped):
+//   - NEVER strips an item's last tag — an untagged item is public, so
+//     sole-tag items are skipped and counted, never exposed;
+//   - idempotent — re-purging an already-gone tag is a no-op;
+//   - reports Purged / SkippedSole counts (SkippedSole > 0 means a capture
+//     raced the delete; it must be surfaced, not hidden).
+//
+// The current SDK exposes only per-item UpdateTags(id, add, remove) and no
+// way to enumerate items by tag, so a client-side sweep is impossible; this
+// returns ErrPurgeTagUnsupported until the RPC ships, at which point the body
+// becomes a one-line client call.
+func (e *Engine) PurgeTag(_ context.Context, _ string) (PurgeResult, error) {
+	return PurgeResult{}, ErrPurgeTagUnsupported
 }
 
 // Close releases the gRPC connection and the cgo key handles. Idempotent.
