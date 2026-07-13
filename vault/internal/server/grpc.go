@@ -199,13 +199,14 @@ func (v *Vault) PurgeGroupTag(ctx context.Context, tag, actor string) string {
 	} else {
 		detail = fmt.Sprintf("tag cleanup: removed from %d items", res.Purged)
 	}
-	v.auditTagCleanup(actor, status, detail)
+	v.auditTagCleanup(actor, status, detail, tag)
 	return detail
 }
 
 // auditTagCleanup records the post-delete tag sweep outcome as its own audit
-// event so a skipped or failed cleanup stays visible after the fact.
-func (v *Vault) auditTagCleanup(actor, status, detail string) {
+// event so a skipped or failed cleanup stays visible after the fact. target
+// is the swept tag — the deleted group's immutable id.
+func (v *Vault) auditTagCleanup(actor, status, detail, target string) {
 	if v.audit == nil || !v.audit.Enabled() {
 		return
 	}
@@ -215,6 +216,7 @@ func (v *Vault) auditTagCleanup(actor, status, detail string) {
 		Method:    "admin.group.tag_cleanup",
 		Status:    status,
 		SourceIP:  "admin-uds",
+		Target:    target,
 	}
 	if status != "success" {
 		entry.Error = &detail
