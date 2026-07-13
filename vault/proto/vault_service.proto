@@ -28,6 +28,22 @@ service VaultService {
   // include_member_roles adds the per-user (group, role) listing and is
   // restricted to the organization admin (plan §5, §6-D8, D11).
   rpc GetPermissions(GetPermissionsRequest) returns (GetPermissionsResponse);
+
+  // Invite redemption (design-decisions §8.3/§8.4, model P) — the only two
+  // calls made WITHOUT a token. The invite code (handle) is a one-time claim
+  // ticket, like a coat-check tag: the real access token stays sealed inside
+  // the vault until Unwrap exchanges the ticket for it, exactly once.
+
+  // Pre-validates an invite code and returns who/what it is for, so the
+  // client can show the invite before consuming it. Read-only: never consumes
+  // the code, never returns the token.
+  rpc LookupWrap(LookupWrapRequest) returns (LookupWrapResponse);
+
+  // Exchanges a pending invite code for its sealed access token, exactly
+  // once. The consumed state is written to disk before the token is released
+  // (a crash can lose an invite, never double-release a token), and the
+  // member is advanced invited→active in the same call.
+  rpc Unwrap(UnwrapRequest) returns (UnwrapResponse);
 }
 
 // ─── GetAgentManifest ─────────────────────────────────────────────
@@ -129,4 +145,36 @@ message GetPermissionsResponse {
   repeated TreeNode tree = 3;               // reachable groups, depth-annotated
   repeated MemberRole member_roles = 4;     // populated only for admin + include_member_roles
   string error = 5;                         // Non-empty on error
+}
+
+// ─── LookupWrap / Unwrap (invite redemption — pre-auth) ───────────
+
+message LookupWrapRequest {
+  // Invite code from the invite mail. Not a secret — a one-time claim ticket
+  // pointing at the sealed token. Fixed 32 hex chars.
+  string handle = 1 [(buf.validate.field).string = {min_len: 32, max_len: 32}];
+}
+
+message LookupWrapResponse {
+  string email = 1;      // who the invite is for
+  string role = 2;       // token role the invite grants
+  string expires_at = 3; // RFC3339 UTC
+  // Wrap-path binding (§8.3): which surface issued this wrap. The client
+  // compares it against its baked expected constant to detect a wrap minted
+  // by any other surface.
+  string creation_path = 4;
+  string error = 5;      // Non-empty on error
+}
+
+message UnwrapRequest {
+  // Invite code to consume — same one-time ticket LookupWrap pre-validates.
+  string handle = 1 [(buf.validate.field).string = {min_len: 32, max_len: 32}];
+}
+
+message UnwrapResponse {
+  // The released access token (evt_...). This is the only moment it ever
+  // leaves the vault; the client must store it and never display it.
+  string token = 1;
+  string member_id = 2; // activated member's immutable id
+  string error = 3;     // Non-empty on error
 }

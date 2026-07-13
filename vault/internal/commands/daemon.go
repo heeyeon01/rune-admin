@@ -134,6 +134,9 @@ func runDaemonStart(ctx context.Context) error {
 	// member disable), and a registered user's token email resolves to the
 	// member UUID the groups judge is keyed by.
 	v.SetMemberDirectory(memberStore)
+	// Wire the pre-auth invite redemption RPCs (LookupWrap/Unwrap — §8.3/§8.4
+	// model P) to the invite wrap store and the member registry.
+	v.SetInviteRedemption(inviteStore, memberStore)
 
 	slog.Info("vault: starting daemon",
 		"pid", os.Getpid(),

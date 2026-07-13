@@ -770,6 +770,238 @@ func (x *GetPermissionsResponse) GetError() string {
 	return ""
 }
 
+type LookupWrapRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Invite code from the invite mail. Not a secret — a one-time claim ticket
+	// pointing at the sealed token. Fixed 32 hex chars.
+	Handle        string `protobuf:"bytes,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupWrapRequest) Reset() {
+	*x = LookupWrapRequest{}
+	mi := &file_vault_service_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupWrapRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupWrapRequest) ProtoMessage() {}
+
+func (x *LookupWrapRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupWrapRequest.ProtoReflect.Descriptor instead.
+func (*LookupWrapRequest) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *LookupWrapRequest) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+type LookupWrapResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Email     string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`                          // who the invite is for
+	Role      string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`                            // token role the invite grants
+	ExpiresAt string                 `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"` // RFC3339 UTC
+	// Wrap-path binding (§8.3): which surface issued this wrap. The client
+	// compares it against its baked expected constant to detect a wrap minted
+	// by any other surface.
+	CreationPath  string `protobuf:"bytes,4,opt,name=creation_path,json=creationPath,proto3" json:"creation_path,omitempty"`
+	Error         string `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"` // Non-empty on error
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupWrapResponse) Reset() {
+	*x = LookupWrapResponse{}
+	mi := &file_vault_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupWrapResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupWrapResponse) ProtoMessage() {}
+
+func (x *LookupWrapResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupWrapResponse.ProtoReflect.Descriptor instead.
+func (*LookupWrapResponse) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *LookupWrapResponse) GetEmail() string {
+	if x != nil {
+		return x.Email
+	}
+	return ""
+}
+
+func (x *LookupWrapResponse) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *LookupWrapResponse) GetExpiresAt() string {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return ""
+}
+
+func (x *LookupWrapResponse) GetCreationPath() string {
+	if x != nil {
+		return x.CreationPath
+	}
+	return ""
+}
+
+func (x *LookupWrapResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+type UnwrapRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Invite code to consume — same one-time ticket LookupWrap pre-validates.
+	Handle        string `protobuf:"bytes,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnwrapRequest) Reset() {
+	*x = UnwrapRequest{}
+	mi := &file_vault_service_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnwrapRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnwrapRequest) ProtoMessage() {}
+
+func (x *UnwrapRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnwrapRequest.ProtoReflect.Descriptor instead.
+func (*UnwrapRequest) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *UnwrapRequest) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+type UnwrapResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The released access token (evt_...). This is the only moment it ever
+	// leaves the vault; the client must store it and never display it.
+	Token         string `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	MemberId      string `protobuf:"bytes,2,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"` // activated member's immutable id
+	Error         string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`                       // Non-empty on error
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnwrapResponse) Reset() {
+	*x = UnwrapResponse{}
+	mi := &file_vault_service_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnwrapResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnwrapResponse) ProtoMessage() {}
+
+func (x *UnwrapResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vault_service_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnwrapResponse.ProtoReflect.Descriptor instead.
+func (*UnwrapResponse) Descriptor() ([]byte, []int) {
+	return file_vault_service_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *UnwrapResponse) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *UnwrapResponse) GetMemberId() string {
+	if x != nil {
+		return x.MemberId
+	}
+	return ""
+}
+
+func (x *UnwrapResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 var File_vault_service_proto protoreflect.FileDescriptor
 
 const file_vault_service_proto_rawDesc = "" +
@@ -828,12 +1060,30 @@ const file_vault_service_proto_rawDesc = "" +
 	"\vmemberships\x18\x02 \x03(\v2\x1e.rune.vault.v1.MembershipEntryR\vmemberships\x12+\n" +
 	"\x04tree\x18\x03 \x03(\v2\x17.rune.vault.v1.TreeNodeR\x04tree\x12<\n" +
 	"\fmember_roles\x18\x04 \x03(\v2\x19.rune.vault.v1.MemberRoleR\vmemberRoles\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error2\xe0\x02\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"6\n" +
+	"\x11LookupWrapRequest\x12!\n" +
+	"\x06handle\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10 \x18 R\x06handle\"\x98\x01\n" +
+	"\x12LookupWrapResponse\x12\x14\n" +
+	"\x05email\x18\x01 \x01(\tR\x05email\x12\x12\n" +
+	"\x04role\x18\x02 \x01(\tR\x04role\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x03 \x01(\tR\texpiresAt\x12#\n" +
+	"\rcreation_path\x18\x04 \x01(\tR\fcreationPath\x12\x14\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"2\n" +
+	"\rUnwrapRequest\x12!\n" +
+	"\x06handle\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10 \x18 R\x06handle\"Y\n" +
+	"\x0eUnwrapResponse\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1b\n" +
+	"\tmember_id\x18\x02 \x01(\tR\bmemberId\x12\x14\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error2\xfa\x03\n" +
 	"\fVaultService\x12c\n" +
 	"\x10GetAgentManifest\x12&.rune.vault.v1.GetAgentManifestRequest\x1a'.rune.vault.v1.GetAgentManifestResponse\x12E\n" +
 	"\x06Insert\x12\x1c.rune.vault.v1.InsertRequest\x1a\x1d.rune.vault.v1.InsertResponse\x12E\n" +
 	"\x06Search\x12\x1c.rune.vault.v1.SearchRequest\x1a\x1d.rune.vault.v1.SearchResponse\x12]\n" +
-	"\x0eGetPermissions\x12$.rune.vault.v1.GetPermissionsRequest\x1a%.rune.vault.v1.GetPermissionsResponseb\x06proto3"
+	"\x0eGetPermissions\x12$.rune.vault.v1.GetPermissionsRequest\x1a%.rune.vault.v1.GetPermissionsResponse\x12Q\n" +
+	"\n" +
+	"LookupWrap\x12 .rune.vault.v1.LookupWrapRequest\x1a!.rune.vault.v1.LookupWrapResponse\x12E\n" +
+	"\x06Unwrap\x12\x1c.rune.vault.v1.UnwrapRequest\x1a\x1d.rune.vault.v1.UnwrapResponseb\x06proto3"
 
 var (
 	file_vault_service_proto_rawDescOnce sync.Once
@@ -847,7 +1097,7 @@ func file_vault_service_proto_rawDescGZIP() []byte {
 	return file_vault_service_proto_rawDescData
 }
 
-var file_vault_service_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_vault_service_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_vault_service_proto_goTypes = []any{
 	(*GetAgentManifestRequest)(nil),  // 0: rune.vault.v1.GetAgentManifestRequest
 	(*GetAgentManifestResponse)(nil), // 1: rune.vault.v1.GetAgentManifestResponse
@@ -861,6 +1111,10 @@ var file_vault_service_proto_goTypes = []any{
 	(*TreeNode)(nil),                 // 9: rune.vault.v1.TreeNode
 	(*MemberRole)(nil),               // 10: rune.vault.v1.MemberRole
 	(*GetPermissionsResponse)(nil),   // 11: rune.vault.v1.GetPermissionsResponse
+	(*LookupWrapRequest)(nil),        // 12: rune.vault.v1.LookupWrapRequest
+	(*LookupWrapResponse)(nil),       // 13: rune.vault.v1.LookupWrapResponse
+	(*UnwrapRequest)(nil),            // 14: rune.vault.v1.UnwrapRequest
+	(*UnwrapResponse)(nil),           // 15: rune.vault.v1.UnwrapResponse
 }
 var file_vault_service_proto_depIdxs = []int32{
 	5,  // 0: rune.vault.v1.SearchResponse.hits:type_name -> rune.vault.v1.SearchHit
@@ -871,12 +1125,16 @@ var file_vault_service_proto_depIdxs = []int32{
 	2,  // 5: rune.vault.v1.VaultService.Insert:input_type -> rune.vault.v1.InsertRequest
 	4,  // 6: rune.vault.v1.VaultService.Search:input_type -> rune.vault.v1.SearchRequest
 	7,  // 7: rune.vault.v1.VaultService.GetPermissions:input_type -> rune.vault.v1.GetPermissionsRequest
-	1,  // 8: rune.vault.v1.VaultService.GetAgentManifest:output_type -> rune.vault.v1.GetAgentManifestResponse
-	3,  // 9: rune.vault.v1.VaultService.Insert:output_type -> rune.vault.v1.InsertResponse
-	6,  // 10: rune.vault.v1.VaultService.Search:output_type -> rune.vault.v1.SearchResponse
-	11, // 11: rune.vault.v1.VaultService.GetPermissions:output_type -> rune.vault.v1.GetPermissionsResponse
-	8,  // [8:12] is the sub-list for method output_type
-	4,  // [4:8] is the sub-list for method input_type
+	12, // 8: rune.vault.v1.VaultService.LookupWrap:input_type -> rune.vault.v1.LookupWrapRequest
+	14, // 9: rune.vault.v1.VaultService.Unwrap:input_type -> rune.vault.v1.UnwrapRequest
+	1,  // 10: rune.vault.v1.VaultService.GetAgentManifest:output_type -> rune.vault.v1.GetAgentManifestResponse
+	3,  // 11: rune.vault.v1.VaultService.Insert:output_type -> rune.vault.v1.InsertResponse
+	6,  // 12: rune.vault.v1.VaultService.Search:output_type -> rune.vault.v1.SearchResponse
+	11, // 13: rune.vault.v1.VaultService.GetPermissions:output_type -> rune.vault.v1.GetPermissionsResponse
+	13, // 14: rune.vault.v1.VaultService.LookupWrap:output_type -> rune.vault.v1.LookupWrapResponse
+	15, // 15: rune.vault.v1.VaultService.Unwrap:output_type -> rune.vault.v1.UnwrapResponse
+	10, // [10:16] is the sub-list for method output_type
+	4,  // [4:10] is the sub-list for method input_type
 	4,  // [4:4] is the sub-list for extension type_name
 	4,  // [4:4] is the sub-list for extension extendee
 	0,  // [0:4] is the sub-list for field type_name
@@ -893,7 +1151,7 @@ func file_vault_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vault_service_proto_rawDesc), len(file_vault_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

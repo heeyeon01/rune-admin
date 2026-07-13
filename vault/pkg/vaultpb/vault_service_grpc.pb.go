@@ -23,6 +23,8 @@ const (
 	VaultService_Insert_FullMethodName           = "/rune.vault.v1.VaultService/Insert"
 	VaultService_Search_FullMethodName           = "/rune.vault.v1.VaultService/Search"
 	VaultService_GetPermissions_FullMethodName   = "/rune.vault.v1.VaultService/GetPermissions"
+	VaultService_LookupWrap_FullMethodName       = "/rune.vault.v1.VaultService/LookupWrap"
+	VaultService_Unwrap_FullMethodName           = "/rune.vault.v1.VaultService/Unwrap"
 )
 
 // VaultServiceClient is the client API for VaultService service.
@@ -50,6 +52,15 @@ type VaultServiceClient interface {
 	// include_member_roles adds the per-user (group, role) listing and is
 	// restricted to the organization admin (plan §5, §6-D8, D11).
 	GetPermissions(ctx context.Context, in *GetPermissionsRequest, opts ...grpc.CallOption) (*GetPermissionsResponse, error)
+	// Pre-validates an invite code and returns who/what it is for, so the
+	// client can show the invite before consuming it. Read-only: never consumes
+	// the code, never returns the token.
+	LookupWrap(ctx context.Context, in *LookupWrapRequest, opts ...grpc.CallOption) (*LookupWrapResponse, error)
+	// Exchanges a pending invite code for its sealed access token, exactly
+	// once. The consumed state is written to disk before the token is released
+	// (a crash can lose an invite, never double-release a token), and the
+	// member is advanced invited→active in the same call.
+	Unwrap(ctx context.Context, in *UnwrapRequest, opts ...grpc.CallOption) (*UnwrapResponse, error)
 }
 
 type vaultServiceClient struct {
@@ -100,6 +111,26 @@ func (c *vaultServiceClient) GetPermissions(ctx context.Context, in *GetPermissi
 	return out, nil
 }
 
+func (c *vaultServiceClient) LookupWrap(ctx context.Context, in *LookupWrapRequest, opts ...grpc.CallOption) (*LookupWrapResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LookupWrapResponse)
+	err := c.cc.Invoke(ctx, VaultService_LookupWrap_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vaultServiceClient) Unwrap(ctx context.Context, in *UnwrapRequest, opts ...grpc.CallOption) (*UnwrapResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnwrapResponse)
+	err := c.cc.Invoke(ctx, VaultService_Unwrap_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VaultServiceServer is the server API for VaultService service.
 // All implementations must embed UnimplementedVaultServiceServer
 // for forward compatibility.
@@ -125,6 +156,15 @@ type VaultServiceServer interface {
 	// include_member_roles adds the per-user (group, role) listing and is
 	// restricted to the organization admin (plan §5, §6-D8, D11).
 	GetPermissions(context.Context, *GetPermissionsRequest) (*GetPermissionsResponse, error)
+	// Pre-validates an invite code and returns who/what it is for, so the
+	// client can show the invite before consuming it. Read-only: never consumes
+	// the code, never returns the token.
+	LookupWrap(context.Context, *LookupWrapRequest) (*LookupWrapResponse, error)
+	// Exchanges a pending invite code for its sealed access token, exactly
+	// once. The consumed state is written to disk before the token is released
+	// (a crash can lose an invite, never double-release a token), and the
+	// member is advanced invited→active in the same call.
+	Unwrap(context.Context, *UnwrapRequest) (*UnwrapResponse, error)
 	mustEmbedUnimplementedVaultServiceServer()
 }
 
@@ -146,6 +186,12 @@ func (UnimplementedVaultServiceServer) Search(context.Context, *SearchRequest) (
 }
 func (UnimplementedVaultServiceServer) GetPermissions(context.Context, *GetPermissionsRequest) (*GetPermissionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPermissions not implemented")
+}
+func (UnimplementedVaultServiceServer) LookupWrap(context.Context, *LookupWrapRequest) (*LookupWrapResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LookupWrap not implemented")
+}
+func (UnimplementedVaultServiceServer) Unwrap(context.Context, *UnwrapRequest) (*UnwrapResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Unwrap not implemented")
 }
 func (UnimplementedVaultServiceServer) mustEmbedUnimplementedVaultServiceServer() {}
 func (UnimplementedVaultServiceServer) testEmbeddedByValue()                      {}
@@ -240,6 +286,42 @@ func _VaultService_GetPermissions_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VaultService_LookupWrap_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LookupWrapRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VaultServiceServer).LookupWrap(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VaultService_LookupWrap_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VaultServiceServer).LookupWrap(ctx, req.(*LookupWrapRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _VaultService_Unwrap_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnwrapRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VaultServiceServer).Unwrap(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VaultService_Unwrap_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VaultServiceServer).Unwrap(ctx, req.(*UnwrapRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VaultService_ServiceDesc is the grpc.ServiceDesc for VaultService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -262,6 +344,14 @@ var VaultService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetPermissions",
 			Handler:    _VaultService_GetPermissions_Handler,
+		},
+		{
+			MethodName: "LookupWrap",
+			Handler:    _VaultService_LookupWrap_Handler,
+		},
+		{
+			MethodName: "Unwrap",
+			Handler:    _VaultService_Unwrap_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
