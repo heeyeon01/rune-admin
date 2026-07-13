@@ -250,6 +250,84 @@ func TestAdminInviteAuditEntry(t *testing.T) {
 	}
 }
 
+// emptyTagStats satisfies groups.TagStatsProvider with zero counts so the
+// group-delete sole-tag guard passes in tests without a live runespace.
+type emptyTagStats struct{}
+
+func (emptyTagStats) GetTagStats([]string) (map[string]groups.TagStat, error) {
+	return map[string]groups.TagStat{}, nil
+}
+
+// TestAdminAuditTargets: every admin mutation must record WHAT it acted on
+// (AuditEntry.target) — the member's email, the group (delete also keeps the
+// immutable id since names can be reused), and the "user @ group" membership.
+func TestAdminAuditTargets(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	v := newFileAuditVault(t, auditPath)
+	v.SetTagStats(emptyTagStats{})
+	ts, _ := memberAdminServer(t, v)
+	createMember(t, ts, "kim@corp.com")
+
+	post := func(path, body, label string, want int) {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", bytes.NewReader([]byte(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s status = %d, want %d", label, resp.StatusCode, want)
+		}
+	}
+	post("/groups", `{"name":"팀A","actor":"heeyeon"}`, "create group", http.StatusCreated)
+	post("/groups/팀A/grant", `{"user":"kim@corp.com","role":"write","actor":"heeyeon"}`, "grant", http.StatusCreated)
+	post("/groups/팀A/revoke", `{"user":"kim@corp.com","actor":"heeyeon"}`, "revoke", http.StatusOK)
+	del, _ := http.NewRequest("DELETE", ts.URL+"/groups/팀A?actor=heeyeon", nil)
+	resp, err := http.DefaultClient.Do(del)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete group status = %d", resp.StatusCode)
+	}
+
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byMethod := map[string]AuditEntry{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		byMethod[e.Method] = e
+	}
+	for method, target := range map[string]string{
+		"admin.member.create": "kim@corp.com",
+		"admin.group.create":  "팀A",
+		"admin.group.grant":   "kim@corp.com @ 팀A (write)",
+		"admin.group.revoke":  "kim@corp.com @ 팀A",
+	} {
+		e, ok := byMethod[method]
+		if !ok {
+			t.Errorf("audit missing %s entry", method)
+			continue
+		}
+		if e.Target != target {
+			t.Errorf("%s target = %q, want %q", method, e.Target, target)
+		}
+	}
+	// Delete target carries "name (immutable-id)" — assert the name half and
+	// the parenthesized-id shape without hardcoding the UUID.
+	if e, ok := byMethod["admin.group.delete"]; !ok {
+		t.Error("audit missing admin.group.delete entry")
+	} else if !strings.HasPrefix(e.Target, "팀A (") || !strings.HasSuffix(e.Target, ")") {
+		t.Errorf("admin.group.delete target = %q, want \"팀A (<id>)\"", e.Target)
+	}
+}
+
 // getMembers returns the decoded member list from GET /members.
 func getMembers(t *testing.T, ts *httptest.Server) []map[string]any {
 	t.Helper()

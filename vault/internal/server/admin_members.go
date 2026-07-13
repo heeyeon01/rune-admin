@@ -93,9 +93,9 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			// token/group stores already live with (see DELETE /tokens).
 			ms.members.Flush()
 			v.Groups().Flush()
-			auditAdminGroup(v, "admin.group.grant", body.Actor)
+			auditAdmin(v, "admin.group.grant", body.Actor, fmt.Sprintf("%s @ %s (%s)", body.Email, body.Group, body.GroupRole))
 		}
-		auditAdminMember(v, "admin.member.create", body.Actor)
+		auditAdmin(v, "admin.member.create", body.Actor, body.Email)
 		writeJSON(w, http.StatusCreated, m)
 	})
 
@@ -165,7 +165,7 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			// token above already kills the sealed value — an Unwrap after this
 			// point releases a token that no longer authenticates.
 		}
-		auditAdminMember(v, "admin.member.update", actor)
+		auditAdmin(v, "admin.member.update", actor, m.Email)
 		writeJSON(w, http.StatusOK, m)
 	})
 
@@ -265,7 +265,7 @@ func registerMemberRoutes(mux *http.ServeMux, v *Vault, ms *memberSubsystem) {
 			slog.Warn("invite mail delivery failed; invite stands, operator can resend",
 				"member_id", m.ID, "email", m.Email, "err", err)
 		}
-		auditAdminMember(v, "admin.invite.issue", body.Actor)
+		auditAdmin(v, "admin.invite.issue", body.Actor, m.Email)
 		writeJSON(w, http.StatusCreated, bundle)
 	})
 }
@@ -319,20 +319,4 @@ func writeMemberError(w http.ResponseWriter, err error) {
 	default:
 		writeError(w, http.StatusBadRequest, err.Error())
 	}
-}
-
-// auditAdminMember emits an audit entry for a member/invite mutation over the
-// admin socket (sibling of auditAdminGroup; methods admin.member.create|
-// update, admin.invite.issue).
-func auditAdminMember(v *Vault, method, actor string) {
-	if v.audit == nil || !v.audit.Enabled() {
-		return
-	}
-	v.audit.Log(AuditEntry{
-		Timestamp: nowUTCISO(),
-		UserID:    localAdminActor(actor),
-		Method:    method,
-		Status:    "success",
-		SourceIP:  "admin-uds",
-	})
 }
