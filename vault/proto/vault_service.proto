@@ -31,6 +31,28 @@ service VaultService {
   // so rune-mcp can push it down to runed for insert routing. Public
   // structural data — same wire shape as runespace's GetCentroids.
   rpc GetCentroids(GetCentroidsRequest) returns (stream CentroidChunk);
+
+  // Returns the caller's own memberships and the depth-annotated group tree
+  // they can reach by effective role (recall scope) — requirements 4 and 12.
+  // include_member_roles adds the per-user (group, role) listing and is
+  // restricted to the organization admin (plan §5, §6-D8, D11).
+  rpc GetPermissions(GetPermissionsRequest) returns (GetPermissionsResponse);
+
+  // Invite redemption (design-decisions §8.3/§8.4, model P) — the only two
+  // calls made WITHOUT a token. The invite code (handle) is a one-time claim
+  // ticket, like a coat-check tag: the real access token stays sealed inside
+  // the vault until Unwrap exchanges the ticket for it, exactly once.
+
+  // Pre-validates an invite code and returns who/what it is for, so the
+  // client can show the invite before consuming it. Read-only: never consumes
+  // the code, never returns the token.
+  rpc LookupWrap(LookupWrapRequest) returns (LookupWrapResponse);
+
+  // Exchanges a pending invite code for its sealed access token, exactly
+  // once. The consumed state is written to disk before the token is released
+  // (a crash can lose an invite, never double-release a token), and the
+  // member is advanced invited→active in the same call.
+  rpc Unwrap(UnwrapRequest) returns (UnwrapResponse);
 }
 
 // ─── GetAgentManifest ─────────────────────────────────────────────
@@ -75,6 +97,15 @@ message InsertRequest {
   uint32 cluster_id = 7;
   // Centroid set version the routing was computed against.
   string centroid_set_version = 8 [(buf.validate.field).string.min_len = 1];
+  // GRAFTED capture-time group RBAC (plan §6-D6; field 9 — NOT 4, which is `id`
+  // here; the plaintext RBAC vault used field 4). Optional: the caller's DIRECT
+  // groups (role >= write) to tag this item with. Empty = all of the caller's
+  // direct write groups. Values are group ids or unique names; the vault
+  // resolves and validates them and rejects inherited descendant groups so a
+  // superior's memory never leaks downward (plan §0 top-priority invariant).
+  // PLAINTEXT: the vault reads these to compute runespace filter tags; they are
+  // never placed inside the sealed metadata envelope or the encrypted blobs.
+  repeated string share_groups = 9;
 }
 
 message InsertResponse {
@@ -136,4 +167,80 @@ message CentroidBatch {
 message Centroid {
   uint32 id = 1;
   repeated float vec = 2 [packed = true];
+}
+
+// ─── GetPermissions (auth query — requirements 4, 8, 12) ──────────
+
+message GetPermissionsRequest {
+  // Auth token. Required, fixed 36 chars.
+  string token = 1 [(buf.validate.field).string = {min_len: 36, max_len: 36}];
+  // Optional: restrict the returned tree to this group's subtree (id or name).
+  string root_group = 2;
+  // When true, populate member_roles with the org-wide per-user (group, role)
+  // listing. Organization admin only — a non-admin request is PermissionDenied.
+  bool include_member_roles = 3;
+}
+
+// MembershipEntry is one direct (group, role) binding the caller holds.
+message MembershipEntry {
+  string group_id = 1;
+  string group_name = 2;
+  string role = 3;  // read | write | edit
+}
+
+// TreeNode is one group the caller can reach by effective role, depth-annotated.
+message TreeNode {
+  string group_id = 1;
+  string name = 2;
+  string parent_id = 3;    // empty for a root group
+  int32  depth = 4;        // 0 = root of the group tree
+  string effective_role = 5;
+}
+
+// MemberRole is one org-wide (user, group, role) row (admin-only listing).
+message MemberRole {
+  string user = 1;         // email (the person key, plan §0)
+  string group_id = 2;
+  string group_name = 3;
+  string role = 4;
+}
+
+message GetPermissionsResponse {
+  string me = 1;                            // caller email
+  repeated MembershipEntry memberships = 2; // caller's direct bindings
+  repeated TreeNode tree = 3;               // reachable groups, depth-annotated
+  repeated MemberRole member_roles = 4;     // populated only for admin + include_member_roles
+  string error = 5;                         // Non-empty on error
+}
+
+// ─── LookupWrap / Unwrap (invite redemption — pre-auth) ───────────
+
+message LookupWrapRequest {
+  // Invite code from the invite mail. Not a secret — a one-time claim ticket
+  // pointing at the sealed token. Fixed 32 hex chars.
+  string handle = 1 [(buf.validate.field).string = {min_len: 32, max_len: 32}];
+}
+
+message LookupWrapResponse {
+  string email = 1;      // who the invite is for
+  string role = 2;       // token role the invite grants
+  string expires_at = 3; // RFC3339 UTC
+  // Wrap-path binding (§8.3): which surface issued this wrap. The client
+  // compares it against its baked expected constant to detect a wrap minted
+  // by any other surface.
+  string creation_path = 4;
+  string error = 5;      // Non-empty on error
+}
+
+message UnwrapRequest {
+  // Invite code to consume — same one-time ticket LookupWrap pre-validates.
+  string handle = 1 [(buf.validate.field).string = {min_len: 32, max_len: 32}];
+}
+
+message UnwrapResponse {
+  // The released access token (evt_...). This is the only moment it ever
+  // leaves the vault; the client must store it and never display it.
+  string token = 1;
+  string member_id = 2; // activated member's immutable id
+  string error = 3;     // Non-empty on error
 }
