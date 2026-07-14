@@ -85,7 +85,17 @@ func runDaemonStart(ctx context.Context) error {
 	// cyclic group tree or a malformed/duplicate-keyed file fails startup on
 	// purpose.
 	groupStore := groups.NewStore()
-	groupStore.SetLimits(groups.Limits{TopKRead: cfg.Groups.TopKRead, TopKWrite: cfg.Groups.TopKWrite})
+	// Preserve the store's built-in DefaultLimits (plan §5: read 10 / write 50)
+	// when config omits a value — a zero TopKRead would otherwise reject every
+	// recall (TopKLimit returns 0 → topK ≥ 1 always exceeds it).
+	lim := groups.DefaultLimits()
+	if cfg.Groups.TopKRead > 0 {
+		lim.TopKRead = cfg.Groups.TopKRead
+	}
+	if cfg.Groups.TopKWrite > 0 {
+		lim.TopKWrite = cfg.Groups.TopKWrite
+	}
+	groupStore.SetLimits(lim)
 	groupStore.SetOrgAdmins(cfg.Groups.OrgAdmins...)
 	// Memberships are keyed by the immutable member UUID, not the email:
 	// inject the id-format contract before the store loads so a legacy

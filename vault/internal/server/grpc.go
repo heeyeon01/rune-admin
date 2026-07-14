@@ -354,6 +354,13 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 	return &pb.InsertResponse{Id: it.ID}, nil
 }
 
+// publicOnlyScopeSentinel is the recall scope sent for a valid token with no
+// group memberships: a non-UUID tag that matches no real group, so runespace
+// returns only untagged (public) items instead of treating an empty scope as
+// "filtering off" (which would leak every record for the vault to decrypt).
+// Default-deny for private memories (plan §0).
+const publicOnlyScopeSentinel = "__rune_no_access__"
+
 // ── Search (recall + novelty) ─────────────────────────────────────
 
 func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
@@ -377,18 +384,50 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		return &pb.SearchResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := role.CheckScope("decrypt_scores"); err != nil {
-		statusStr = "denied"
-		ed := err.Error()
-		errDetail = &ed
-		return &pb.SearchResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+
+	// Recall scope + top_k cap. When group RBAC is wired the judge decides both
+	// (plan §5/§6-D3): what the caller SEES is bounded by their recall scope —
+	// their groups ∪ recursive descendants, recomputed per request so a revoke
+	// takes effect at once. Until the daemon wires it, fall back to the legacy
+	// token-role gate and restrict recall to public (untagged) items only.
+	var scope []string
+	if s.v.groups != nil {
+		key, _, rerr := s.v.resolveMemberAccess(username)
+		if rerr != nil {
+			statusStr = "denied"
+			ed := rerr.Error()
+			errDetail = &ed
+			return &pb.SearchResponse{Error: rerr.Error()}, status.Error(codes.PermissionDenied, rerr.Error())
+		}
+		if limit := s.v.groups.TopKLimit(key); int(topK) > limit {
+			statusStr = "denied"
+			msg := fmt.Sprintf("top_k %d exceeds limit %d for your role", topK, limit)
+			errDetail = &msg
+			return &pb.SearchResponse{Error: msg}, status.Error(codes.InvalidArgument, msg)
+		}
+		scope = s.v.groups.RecallScope(key)
+	} else {
+		if err := role.CheckScope("decrypt_scores"); err != nil {
+			statusStr = "denied"
+			ed := err.Error()
+			errDetail = &ed
+			return &pb.SearchResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if int(topK) > role.TopK {
+			te := tokens.ErrTopKExceeded{Requested: int(topK), MaxTopK: role.TopK, RoleName: role.Name}
+			statusStr = "denied"
+			msg := te.Error()
+			errDetail = &msg
+			return &pb.SearchResponse{Error: msg}, status.Error(codes.InvalidArgument, msg)
+		}
 	}
-	if int(topK) > role.TopK {
-		te := tokens.ErrTopKExceeded{Requested: int(topK), MaxTopK: role.TopK, RoleName: role.Name}
-		statusStr = "denied"
-		msg := te.Error()
-		errDetail = &msg
-		return &pb.SearchResponse{Error: msg}, status.Error(codes.InvalidArgument, msg)
+	// fail-OPEN fix (plan §0): runespace treats an empty scope as "filtering
+	// off" and would return every record for the vault to decrypt (org-wide
+	// leak). Substitute a sentinel that matches no real group so only untagged
+	// (public) items pass — default-deny. Covers a zero-membership caller and
+	// the unwired legacy path alike.
+	if len(scope) == 0 {
+		scope = []string{publicOnlyScopeSentinel}
 	}
 	if s.v.engine == nil {
 		statusStr = "error"
@@ -397,7 +436,7 @@ func (s *VaultGRPC) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Sear
 		return &pb.SearchResponse{Error: msg}, status.Error(codes.Internal, msg)
 	}
 
-	hits, err := s.v.engine.Search(ctx, req.GetVector(), int(topK))
+	hits, err := s.v.engine.Search(ctx, req.GetVector(), int(topK), scope...)
 	if err != nil {
 		statusStr = "error"
 		msg := err.Error()

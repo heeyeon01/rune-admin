@@ -180,9 +180,16 @@ type SearchHit struct {
 }
 
 // Search runs the blind search (plaintext query → decrypted scores → ranked
-// hits with metadata resolved).
-func (e *Engine) Search(ctx context.Context, vec []float32, topK int) ([]SearchHit, error) {
-	matches, err := e.client.Search(ctx, vec, topK)
+// hits with metadata resolved). filterScope is the caller's recall scope (the
+// group tags they may see, plan §5); runespace folds out any item whose tags
+// do not intersect it. An empty scope is REFUSED: the team-based filter reads
+// no scope as "filtering off" (org-wide visibility), so every caller must pass
+// an explicit scope — a zero-membership caller passes the public-only sentinel.
+func (e *Engine) Search(ctx context.Context, vec []float32, topK int, filterScope ...string) ([]SearchHit, error) {
+	if len(filterScope) == 0 {
+		return nil, errors.New("crypto: empty recall scope: refusing unfiltered search (callers must pass an explicit scope; zero-membership callers get the public-only sentinel)")
+	}
+	matches, err := e.client.Search(ctx, vec, topK, runespace.WithScope(filterScope...))
 	if err != nil {
 		return nil, err
 	}
