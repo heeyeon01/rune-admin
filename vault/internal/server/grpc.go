@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 	"unicode/utf8"
@@ -16,6 +17,8 @@ import (
 	runespace "github.com/CryptoLabInc/runespace-sdk"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
 )
@@ -29,8 +32,14 @@ const MaxMessageSize = 256 * 1024 * 1024
 type Vault struct {
 	cfg    *Config
 	tokens *tokens.Store
+	groups *groups.Store
 	engine *crypto.Engine
 	audit  *AuditLogger
+
+	// memberDir backs the per-request email → member-UUID judge-key resolution
+	// and the member-status gate. nil until the daemon wires it via
+	// SetMemberDirectory; nil keeps the judge keyed by the token user.
+	memberDir memberDirectory
 
 	bundleParams crypto.KeysParams
 }
@@ -64,6 +73,67 @@ func (v *Vault) Close() error {
 		_ = v.engine.Close()
 	}
 	return nil
+}
+
+// SetGroups injects the group RBAC store. The daemon calls this with its
+// *groups.Store; left nil, capture falls back to the legacy token-role gate
+// and attaches no group filter tags (see Insert).
+func (v *Vault) SetGroups(g *groups.Store) { v.groups = g }
+
+// memberDirectory is the subset of *members.Store the dataplane needs: email →
+// (member id, status) resolution for the judge key and the member-status gate.
+type memberDirectory interface {
+	LookupByEmail(email string) (id, status string, ok bool)
+	Get(id string) (*members.Member, error)
+}
+
+// SetMemberDirectory injects the member registry. The daemon calls this with
+// its *members.Store; left nil, no member-status gate runs and the judge stays
+// keyed by the token user (there is no registry to consult).
+func (v *Vault) SetMemberDirectory(d memberDirectory) { v.memberDir = d }
+
+// resolveMemberAccess fuses the dataplane member-status gate with judge-key
+// resolution (email → member UUID). With no member directory it returns the
+// token user verbatim, so deployments without the member subsystem keep
+// today's behavior. A disabled member is refused; a token whose identity is
+// shaped like a member id (not an email) is refused so it cannot spoof another
+// member's key.
+func (v *Vault) resolveMemberAccess(user string) (key string, hasRow bool, err error) {
+	if v.memberDir == nil {
+		return user, false, nil
+	}
+	id, st, ok := v.memberDir.LookupByEmail(user)
+	if !ok {
+		if members.ValidateID(user) == nil {
+			return "", false, fmt.Errorf("permission denied: token identity must not be a member id")
+		}
+		return user, false, nil
+	}
+	if st == members.StatusDisabled {
+		return "", true, fmt.Errorf("permission denied: member '%s' is disabled", user)
+	}
+	return id, true, nil
+}
+
+// mapGroupsError maps a groups-store error to the gRPC status code the judge's
+// refusals should surface as.
+func mapGroupsError(err error) codes.Code {
+	switch {
+	case errors.As(err, new(groups.ErrGroupNotFound)):
+		return codes.NotFound
+	case errors.As(err, new(groups.ErrNotAdmin)),
+		errors.As(err, new(groups.ErrNoWriteGroup)),
+		errors.As(err, new(groups.ErrNotDirectMember)),
+		errors.As(err, new(groups.ErrInsufficientRole)):
+		return codes.PermissionDenied
+	case errors.As(err, new(groups.ErrHasChildren)),
+		errors.As(err, new(groups.ErrHasMembers)),
+		errors.As(err, new(groups.ErrSoleTagRecords)),
+		errors.As(err, new(groups.ErrTagStatsUnavailable)):
+		return codes.FailedPrecondition
+	default:
+		return codes.Internal
+	}
 }
 
 // VaultGRPC is the gRPC service wrapper. Exposed for grpc.RegisterService.
@@ -190,12 +260,39 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		return &pb.InsertResponse{Error: msg}, status.Error(st, msg)
 	}
 	user = username
-	if err := role.CheckScope("decrypt_scores"); err != nil {
+
+	// Capture write gate + group filter-tag selection. When the group RBAC
+	// subsystem is wired (s.v.groups != nil), the judge is the SOLE capture
+	// gate (plan §6-D3): it resolves the caller's person key and turns the
+	// request's share_groups into the item's runespace filter tags — the token
+	// role no longer gates capture. Until the daemon wires it (step-wise
+	// graft), fall back to the legacy token-role scope so capture is never
+	// left ungated.
+	var tags []string
+	if s.v.groups != nil {
+		key, _, rerr := s.v.resolveMemberAccess(username)
+		if rerr != nil {
+			statusStr = "denied"
+			ed := rerr.Error()
+			errDetail = &ed
+			return &pb.InsertResponse{Error: rerr.Error()}, status.Error(codes.PermissionDenied, rerr.Error())
+		}
+		selected, gerr := s.v.groups.CaptureTagSet(key, req.GetShareGroups())
+		if gerr != nil {
+			st := mapGroupsError(gerr)
+			statusStr = "denied"
+			ed := gerr.Error()
+			errDetail = &ed
+			return &pb.InsertResponse{Error: gerr.Error()}, status.Error(st, gerr.Error())
+		}
+		tags = selected
+	} else if serr := role.CheckScope("decrypt_scores"); serr != nil {
 		statusStr = "denied"
-		ed := err.Error()
+		ed := serr.Error()
 		errDetail = &ed
-		return &pb.InsertResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+		return &pb.InsertResponse{Error: serr.Error()}, status.Error(codes.PermissionDenied, serr.Error())
 	}
+
 	if s.v.engine == nil {
 		statusStr = "error"
 		msg := "runespace engine not available"
@@ -211,7 +308,7 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 		CentroidSetVersion: req.GetCentroidSetVersion(),
 		Metadata:           req.GetMetadata(),
 	}
-	if err := s.v.engine.ForwardInsert(ctx, it); err != nil {
+	if err := s.v.engine.ForwardInsert(ctx, it, tags...); err != nil {
 		statusStr = "error"
 		msg := err.Error()
 		errDetail = &msg

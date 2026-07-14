@@ -112,12 +112,22 @@ func (e *Engine) Dim() int { return e.keys.Dim() }
 // sealed (agent_dek), verbatim. The vault performs no crypto here — it is a
 // pure forward; idempotency rides on the client-generated it.ID.
 //
+// tags are the caller's capture-time group filter tags (plan §6-D6), computed
+// by the group RBAC judge from the request's share_groups. They ride as an
+// opaque runespace filter-tag set on the item — never inside the sealed
+// metadata or the encrypted blobs — so recall can later scope by group. Empty
+// tags means no group scoping is attached.
+//
 // A centroid-version mismatch is the one error acted on locally: it proves the
 // engine replaced its set while our SDK cache (served to buildBundle and the
 // GetCentroids relay) still holds the old one, so the cache is dropped before
 // the error is relayed — the client's resync then receives the fresh set.
-func (e *Engine) ForwardInsert(ctx context.Context, it runespace.PreEncryptedItem) error {
-	err := e.client.InsertPreEncrypted(ctx, it)
+func (e *Engine) ForwardInsert(ctx context.Context, it runespace.PreEncryptedItem, tags ...string) error {
+	var opts []runespace.InsertOption
+	if len(tags) > 0 {
+		opts = append(opts, runespace.WithFilterTags(tags...))
+	}
+	err := e.client.InsertPreEncrypted(ctx, it, opts...)
 	if errors.Is(err, runespace.ErrCentroidVersionMismatch) {
 		e.client.InvalidateCentroidCache()
 	}
