@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
 
@@ -26,13 +27,17 @@ func newAdminTestVault(t *testing.T) *Vault {
 	store := tokens.NewStore()
 	store.LoadDefaultsWithDemoToken()
 	audit, _ := NewAuditLogger(AuditConfig{Mode: ""})
-	return NewVault(cfg, store, nil, audit)
+	v := NewVault(cfg, store, nil, audit)
+	// The DELETE /tokens handler cascades into the group store
+	// (v.Groups().RemoveUser); wire an empty store so it does not nil-panic.
+	v.SetGroups(groups.NewStore())
+	return v
 }
 
 func adminTestServer(t *testing.T) (*httptest.Server, *Vault) {
 	t.Helper()
 	v := newAdminTestVault(t)
-	ts := httptest.NewServer(buildAdminMux(v))
+	ts := httptest.NewServer(buildAdminMux(v, nil))
 	t.Cleanup(ts.Close)
 	return ts, v
 }
