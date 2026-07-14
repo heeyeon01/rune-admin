@@ -241,3 +241,134 @@ func TestInsertDeniedWhenCallerHasNoWriteGroup(t *testing.T) {
 		t.Fatalf("code = %v, want PermissionDenied (no writable group)", status.Code(err))
 	}
 }
+
+// A non-admin caller must be refused the org-wide member-roles listing — the
+// §6-D8/D11 authorization boundary. (No engine involved.)
+func TestGetPermissionsMemberRolesRequiresOrgAdmin(t *testing.T) {
+	v := newTestVault(t)
+	v.SetGroups(groups.NewStore()) // demo is not an org admin
+	srv := NewVaultGRPC(v)
+	_, err := srv.GetPermissions(context.Background(), &pb.GetPermissionsRequest{
+		Token:              tokens.DemoToken,
+		IncludeMemberRoles: true,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (non-admin member_roles)", status.Code(err))
+	}
+}
+
+// The org admin passes the gate and gets a (here empty) member-roles listing.
+func TestGetPermissionsMemberRolesForOrgAdmin(t *testing.T) {
+	gs := groups.NewStore()
+	gs.SetOrgAdmins("demo") // demo token's user is "demo"
+	v := newTestVault(t)
+	v.SetGroups(gs)
+	srv := NewVaultGRPC(v)
+	resp, err := srv.GetPermissions(context.Background(), &pb.GetPermissionsRequest{
+		Token:              tokens.DemoToken,
+		IncludeMemberRoles: true,
+	})
+	if err != nil {
+		t.Fatalf("GetPermissions(admin): %v", err)
+	}
+	if resp.GetError() != "" {
+		t.Errorf("error = %q, want empty", resp.GetError())
+	}
+}
+
+// Capturing into a nonexistent group is refused (NotFound) — exercises
+// CaptureTagSet's non-empty branch + the NotFound mapping.
+func TestInsertUnknownShareGroupNotFound(t *testing.T) {
+	v := newTestVault(t)
+	v.SetGroups(groups.NewStore())
+	srv := NewVaultGRPC(v)
+	_, err := srv.Insert(context.Background(), &pb.InsertRequest{
+		Token:              tokens.DemoToken,
+		Id:                 "22222222-2222-2222-2222-222222222222",
+		RmpItem:            []byte{0x01},
+		MmItem:             []byte{0x02},
+		CentroidSetVersion: "v1",
+		ShareGroups:        []string{"ghost-group"},
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("code = %v, want NotFound (unknown share_group)", status.Code(err))
+	}
+}
+
+// The §0 invariant at the handler: a caller may not tag an item with a group
+// they are not a direct write member of (PermissionDenied), so a superior's
+// memory can never be pushed into a group they don't belong to.
+func TestInsertShareGroupNotDirectMemberDenied(t *testing.T) {
+	gs := groups.NewStore()
+	if _, err := gs.CreateGroup("team-a", ""); err != nil {
+		t.Fatal(err)
+	}
+	v := newTestVault(t)
+	v.SetGroups(gs) // demo exists as a token user but is NOT a member of team-a
+	srv := NewVaultGRPC(v)
+	_, err := srv.Insert(context.Background(), &pb.InsertRequest{
+		Token:              tokens.DemoToken,
+		Id:                 "33333333-3333-3333-3333-333333333333",
+		RmpItem:            []byte{0x01},
+		MmItem:             []byte{0x02},
+		CentroidSetVersion: "v1",
+		ShareGroups:        []string{"team-a"},
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (not a direct member)", status.Code(err))
+	}
+}
+
+// Recall top_k is now gated by the group judge's per-role limit (plan §5), not
+// the token role. Exceeding it is refused before the engine is touched.
+func TestSearchTopKGatedByGroupLimit(t *testing.T) {
+	gs := groups.NewStore()
+	gs.SetLimits(groups.Limits{TopKRead: 3, TopKWrite: 50})
+	v := newTestVault(t)
+	v.SetGroups(gs) // demo has no write group → read limit 3 applies
+	srv := NewVaultGRPC(v)
+	_, err := srv.Search(context.Background(), &pb.SearchRequest{
+		Token:  tokens.DemoToken,
+		Vector: []float32{0.1, 0.2},
+		TopK:   5,
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (top_k 5 > read limit 3)", status.Code(err))
+	}
+}
+
+// A token whose identity resolves to a DISABLED member is refused on the
+// dataplane (resolveMemberAccess), even though the token itself still
+// validates — defense in depth for member disable.
+func TestInsertDisabledMemberDenied(t *testing.T) {
+	v := newTestVault(t)
+	v.SetGroups(groups.NewStore())
+	tok, err := v.Tokens().AddToken("kim@example.com", "admin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := members.NewStore()
+	if err := ms.LoadFromFile(filepath.Join(t.TempDir(), "members.yml")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ms.Add("kim@example.com", "Kim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := members.StatusDisabled
+	if _, err := ms.Update(m.ID, nil, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	v.SetMemberDirectory(ms)
+	srv := NewVaultGRPC(v)
+	_, err = srv.Insert(context.Background(), &pb.InsertRequest{
+		Token:              tok.Token,
+		Id:                 "44444444-4444-4444-4444-444444444444",
+		RmpItem:            []byte{0x01},
+		MmItem:             []byte{0x02},
+		CentroidSetVersion: "v1",
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (disabled member)", status.Code(err))
+	}
+}
