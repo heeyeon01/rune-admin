@@ -219,3 +219,25 @@ func TestGetPermissionsEmptyForUngroupedUser(t *testing.T) {
 		t.Error("me is empty")
 	}
 }
+
+// ── Insert capture gate (group judge) ─────────────────────────────
+
+// With group RBAC wired, a caller who belongs to no writable group is denied
+// capture by the judge — and the refusal lands BEFORE the engine is touched,
+// so this exercises the step-3 Insert gate (resolveMemberAccess + CaptureTagSet
+// + mapGroupsError) without a live runespace engine.
+func TestInsertDeniedWhenCallerHasNoWriteGroup(t *testing.T) {
+	v := newTestVault(t)
+	v.SetGroups(groups.NewStore()) // empty store → demo user is in no group
+	srv := NewVaultGRPC(v)
+	_, err := srv.Insert(context.Background(), &pb.InsertRequest{
+		Token:              tokens.DemoToken,
+		Id:                 "11111111-1111-1111-1111-111111111111",
+		RmpItem:            []byte{0x01},
+		MmItem:             []byte{0x02},
+		CentroidSetVersion: "v1",
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want PermissionDenied (no writable group)", status.Code(err))
+	}
+}

@@ -9,6 +9,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/invites"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/server"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 )
@@ -77,8 +80,43 @@ func runDaemonStart(ctx context.Context) error {
 	}
 	defer audit.Close()
 
+	// Group RBAC + member/invite stores (plan §6-D2, §8.3): load-once with the
+	// same debounced-persist pattern as tokens; missing files start empty. A
+	// cyclic group tree or a malformed/duplicate-keyed file fails startup on
+	// purpose.
+	groupStore := groups.NewStore()
+	groupStore.SetLimits(groups.Limits{TopKRead: cfg.Groups.TopKRead, TopKWrite: cfg.Groups.TopKWrite})
+	groupStore.SetOrgAdmins(cfg.Groups.OrgAdmins...)
+	// Memberships are keyed by the immutable member UUID, not the email:
+	// inject the id-format contract before the store loads so a legacy
+	// email-keyed memberships.yml refuses to boot.
+	groupStore.SetPersonKeyValidator(members.ValidateID)
+	groupsPath, membershipsPath := cfg.GroupsFiles()
+	if err := groupStore.LoadFromFiles(groupsPath, membershipsPath); err != nil {
+		return fmt.Errorf("daemon: load groups: %w", err)
+	}
+	defer groupStore.Shutdown()
+
+	memberStore := members.NewStore()
+	inviteStore := invites.NewStore()
+	membersPath, invitesPath := cfg.MembersFiles()
+	if err := memberStore.LoadFromFile(membersPath); err != nil {
+		return fmt.Errorf("daemon: load members: %w", err)
+	}
+	defer memberStore.Shutdown()
+	if err := inviteStore.LoadFromFile(invitesPath); err != nil {
+		return fmt.Errorf("daemon: load invites: %w", err)
+	}
+	defer inviteStore.Shutdown()
+
 	v := server.NewVault(cfg, store, eng, audit)
 	defer v.Close()
+	// Flip the capture dataplane from the legacy token-role gate to the group
+	// judge, and turn on the permissions / invite-redemption RPCs (all nil
+	// until now → legacy fallback / Unimplemented).
+	v.SetGroups(groupStore)
+	v.SetMemberDirectory(memberStore)
+	v.SetInviteRedemption(inviteStore, memberStore)
 
 	slog.Info("vault: starting daemon",
 		"pid", os.Getpid(),

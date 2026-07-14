@@ -32,10 +32,63 @@ type Config struct {
 	Envector EnvectorConfig `yaml:"envector"`
 	Tokens   TokensConfig   `yaml:"tokens"`
 	Audit    AuditConfig    `yaml:"audit"`
+	Groups   GroupsConfig   `yaml:"groups"`
+	Members  MembersConfig  `yaml:"members"`
 
 	// Source records where this Config was loaded from (resolved absolute
 	// path), populated by LoadConfig. Empty for in-memory test configs.
 	Source string `yaml:"-" json:"-"`
+}
+
+// GroupsConfig configures the group RBAC store (plan §6-D2). File paths default
+// to groups.yml / memberships.yml in the same directory as tokens_file.
+type GroupsConfig struct {
+	GroupsFile      string `yaml:"groups_file"`
+	MembershipsFile string `yaml:"memberships_file"`
+	TopKRead        int    `yaml:"topk_read"`
+	TopKWrite       int    `yaml:"topk_write"`
+	// OrgAdmins lists the organization admin (Owner) emails — the org-wide
+	// identity that alone may grant/revoke and read the member-roles listing
+	// (plan §5, §6-D8). A list is accepted so the operator can rotate.
+	OrgAdmins []string `yaml:"org_admins"`
+}
+
+// MembersConfig configures the member registry + invite wrap stores. Only the
+// store file paths are wired in this graft; the invite-CREATION fields (mailer,
+// TTL, vault-conn) land with the admin member-invite surface, which is deferred.
+type MembersConfig struct {
+	MembersFile string `yaml:"members_file"` // default: members.yml beside tokens_file
+	InvitesFile string `yaml:"invites_file"` // default: invites.yml beside tokens_file
+}
+
+// GroupsFiles resolves the group store paths, defaulting to the tokens_file
+// directory.
+func (c *Config) GroupsFiles() (groupsPath, membershipsPath string) {
+	dir := filepath.Dir(c.Tokens.TokensFile)
+	groupsPath = c.Groups.GroupsFile
+	if groupsPath == "" {
+		groupsPath = filepath.Join(dir, "groups.yml")
+	}
+	membershipsPath = c.Groups.MembershipsFile
+	if membershipsPath == "" {
+		membershipsPath = filepath.Join(dir, "memberships.yml")
+	}
+	return groupsPath, membershipsPath
+}
+
+// MembersFiles resolves the member/invite store paths (same tokens_file
+// directory default as GroupsFiles).
+func (c *Config) MembersFiles() (membersPath, invitesPath string) {
+	dir := filepath.Dir(c.Tokens.TokensFile)
+	membersPath = c.Members.MembersFile
+	if membersPath == "" {
+		membersPath = filepath.Join(dir, "members.yml")
+	}
+	invitesPath = c.Members.InvitesFile
+	if invitesPath == "" {
+		invitesPath = filepath.Join(dir, "invites.yml")
+	}
+	return membersPath, invitesPath
 }
 
 type ServerConfig struct {
