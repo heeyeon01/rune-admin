@@ -18,6 +18,7 @@ import (
 
 	"github.com/CryptoLabInc/rune-admin/vault/internal/crypto"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/groups"
+	"github.com/CryptoLabInc/rune-admin/vault/internal/invites"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/members"
 	"github.com/CryptoLabInc/rune-admin/vault/internal/tokens"
 	pb "github.com/CryptoLabInc/rune-admin/vault/pkg/vaultpb"
@@ -40,6 +41,12 @@ type Vault struct {
 	// and the member-status gate. nil until the daemon wires it via
 	// SetMemberDirectory; nil keeps the judge keyed by the token user.
 	memberDir memberDirectory
+
+	// inviteRedeem + memberAct back the pre-auth invite redemption RPCs
+	// (LookupWrap/Unwrap). nil until the daemon wires them via
+	// SetInviteRedemption; nil = the redemption surface answers Unimplemented.
+	inviteRedeem inviteRedemption
+	memberAct    memberActivator
 
 	bundleParams crypto.KeysParams
 }
@@ -91,6 +98,27 @@ type memberDirectory interface {
 // its *members.Store; left nil, no member-status gate runs and the judge stays
 // keyed by the token user (there is no registry to consult).
 func (v *Vault) SetMemberDirectory(d memberDirectory) { v.memberDir = d }
+
+// inviteRedemption is the subset of *invites.Store the pre-auth redemption RPCs
+// need: pre-validate a wrap (Lookup) and consume it once (Unwrap).
+type inviteRedemption interface {
+	Lookup(handle, creationPath string) (*invites.ClearBundle, error)
+	Unwrap(handle string) (token, memberID string, err error)
+}
+
+// memberActivator advances a redeemed member invited→active (satisfied by
+// *members.Store).
+type memberActivator interface {
+	Activate(id string) error
+}
+
+// SetInviteRedemption injects the invite wrap store and the member-activation
+// hook backing LookupWrap/Unwrap. The daemon calls this with its *invites.Store
+// and *members.Store; left nil, LookupWrap/Unwrap answer Unimplemented.
+func (v *Vault) SetInviteRedemption(inv inviteRedemption, act memberActivator) {
+	v.inviteRedeem = inv
+	v.memberAct = act
+}
 
 // resolveMemberAccess fuses the dataplane member-status gate with judge-key
 // resolution (email → member UUID). With no member directory it returns the
@@ -550,4 +578,235 @@ func (s *VaultGRPC) GetCentroids(req *pb.GetCentroidsRequest, stream pb.VaultSer
 	}
 	resultCount = len(cs.Vectors)
 	return nil
+}
+
+// ── GetPermissions (auth query — requirements 4, 8, 12) ───────────
+
+func (s *VaultGRPC) GetPermissions(ctx context.Context, req *pb.GetPermissionsRequest) (*pb.GetPermissionsResponse, error) {
+	start := time.Now()
+	user := s.v.tokens.GetUsername(req.GetToken())
+	if user == "" {
+		user = "unknown"
+	}
+	resultCount := 0
+	statusStr := "success"
+	var errDetail *string
+	defer func() {
+		s.emit(ctx, "get_permissions", user, nil, resultCount, statusStr, errDetail, time.Since(start))
+	}()
+
+	// Graft guard: until the daemon wires the groups store (SetGroups), the
+	// RBAC surface is off. Answer Unimplemented rather than nil-panic.
+	if s.v.groups == nil {
+		msg := "group RBAC is not enabled on this vault"
+		statusStr = "error"
+		errDetail = &msg
+		return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.Unimplemented, msg)
+	}
+
+	username, _, err := s.v.tokens.Validate(req.GetToken())
+	if err != nil {
+		st, msg := mapTokenError(err)
+		statusStr, errDetail = errStatus(err)
+		return &pb.GetPermissionsResponse{Error: msg}, status.Error(st, msg)
+	}
+	user = username
+	key, hasRow, err := s.v.resolveMemberAccess(username)
+	if err != nil {
+		statusStr = "denied"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(codes.PermissionDenied, err.Error())
+	}
+
+	// The tree/memberships come from the judge keyed by the resolved person
+	// key (member UUID when registered); Me below stays the EMAIL — the human
+	// identity from the token.
+	view, err := s.v.groups.Permissions(key, req.GetRootGroup())
+	if err != nil {
+		// An unknown root_group is NOT an error — the judge folds it into an
+		// empty tree, identical to an unreachable group, so the response can
+		// never oracle group existence. Anything surfacing here is an internal
+		// tree-invariant failure.
+		statusStr = "error"
+		ed := err.Error()
+		errDetail = &ed
+		return &pb.GetPermissionsResponse{Error: err.Error()}, status.Error(codes.Internal, err.Error())
+	}
+
+	resp := &pb.GetPermissionsResponse{Me: user}
+	for _, m := range view.Memberships {
+		resp.Memberships = append(resp.Memberships, &pb.MembershipEntry{
+			GroupId: m.GroupID, GroupName: m.GroupName, Role: string(m.Role),
+		})
+	}
+	for _, n := range view.Tree {
+		resp.Tree = append(resp.Tree, &pb.TreeNode{
+			GroupId: n.GroupID, Name: n.Name, ParentId: n.ParentID,
+			Depth: int32(n.Depth), EffectiveRole: string(n.EffectiveRole),
+		})
+	}
+
+	// member_roles is the org-wide listing — organization admin only (plan
+	// §6-D8, D11): a non-admin request is denied with a reason, never a silent
+	// empty list. Admin power = (token email is a configured org admin) AND
+	// (that email has a registered member row, when a registry is wired).
+	if req.GetIncludeMemberRoles() {
+		if !s.v.groups.IsOrgAdmin(user) {
+			statusStr = "denied"
+			msg := fmt.Sprintf("permission denied: include_member_roles requires the organization admin (Owner); '%s' is not", user)
+			errDetail = &msg
+			return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
+		}
+		if s.v.memberDir != nil && !hasRow {
+			statusStr = "denied"
+			msg := fmt.Sprintf("permission denied: include_member_roles requires the organization admin to be a registered member; '%s' has no member row", user)
+			errDetail = &msg
+			return &pb.GetPermissionsResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
+		}
+		// Membership keys are member UUIDs — map each back to the member email
+		// for display; a key with no member row is shown as-is.
+		for _, mr := range s.v.groups.MemberRoles() {
+			display := mr.User
+			if s.v.memberDir != nil {
+				if m, err := s.v.memberDir.Get(mr.User); err == nil {
+					display = m.Email
+				}
+			}
+			resp.MemberRoles = append(resp.MemberRoles, &pb.MemberRole{
+				User: display, GroupId: mr.GroupID, GroupName: mr.GroupName, Role: string(mr.Role),
+			})
+		}
+	}
+
+	resultCount = len(resp.Tree)
+	return resp, nil
+}
+
+// ── LookupWrap / Unwrap (invite redemption — pre-auth) ────────────
+//
+// The only two RPCs callable WITHOUT a token: the invite code (handle) is the
+// credential (design-decisions §8.3/§8.4, model P — rune-mcp redeems the code
+// itself, so the released token only ever travels vault → client over TLS).
+
+// LookupWrap pre-validates an invite code and returns who/what it is for.
+// Read-only: it never consumes the code and never returns the token.
+func (s *VaultGRPC) LookupWrap(ctx context.Context, req *pb.LookupWrapRequest) (*pb.LookupWrapResponse, error) {
+	start := time.Now()
+	user := "unknown"
+	resultCount := 0
+	statusStr := "success"
+	var errDetail *string
+	defer func() {
+		s.emit(ctx, "lookup_wrap", user, nil, resultCount, statusStr, errDetail, time.Since(start))
+	}()
+
+	if s.v.inviteRedeem == nil {
+		msg := "invite redemption is not enabled on this vault"
+		statusStr = "error"
+		errDetail = &msg
+		return &pb.LookupWrapResponse{Error: msg}, status.Error(codes.Unimplemented, msg)
+	}
+	b, err := s.v.inviteRedeem.Lookup(req.GetHandle(), inviteCreationPath)
+	if err != nil {
+		code, msg := mapInviteError(err)
+		statusStr, errDetail = inviteErrStatus(code, msg)
+		return &pb.LookupWrapResponse{Error: msg}, status.Error(code, msg)
+	}
+	user = b.Email
+	resultCount = 1
+	return &pb.LookupWrapResponse{
+		Email:        b.Email,
+		Role:         b.Role,
+		ExpiresAt:    b.ExpiresAt,
+		CreationPath: b.CreationPath,
+	}, nil
+}
+
+// Unwrap exchanges a pending invite code for its sealed token, exactly once,
+// and activates the member in the same call. A disabled member's invite is
+// refused BEFORE the one-time code is burned (so it stays redeemable after a
+// restore); the consumed state is durably on disk before the token is released
+// (invites.Store.Unwrap, persist-before-return); an activation failure returns
+// Internal WITHOUT the token.
+func (s *VaultGRPC) Unwrap(ctx context.Context, req *pb.UnwrapRequest) (*pb.UnwrapResponse, error) {
+	start := time.Now()
+	user := "unknown"
+	resultCount := 0
+	statusStr := "success"
+	var errDetail *string
+	defer func() {
+		s.emit(ctx, "unwrap", user, nil, resultCount, statusStr, errDetail, time.Since(start))
+	}()
+
+	if s.v.inviteRedeem == nil || s.v.memberAct == nil {
+		msg := "invite redemption is not enabled on this vault"
+		statusStr = "error"
+		errDetail = &msg
+		return &pb.UnwrapResponse{Error: msg}, status.Error(codes.Unimplemented, msg)
+	}
+	b, err := s.v.inviteRedeem.Lookup(req.GetHandle(), inviteCreationPath)
+	if err != nil {
+		code, msg := mapInviteError(err)
+		statusStr, errDetail = inviteErrStatus(code, msg)
+		return &pb.UnwrapResponse{Error: msg}, status.Error(code, msg)
+	}
+	user = b.Email
+	if s.v.memberDir != nil {
+		if _, st, ok := s.v.memberDir.LookupByEmail(b.Email); ok && st == members.StatusDisabled {
+			msg := fmt.Sprintf("member '%s' is disabled; invite not consumed", b.Email)
+			statusStr = "denied"
+			errDetail = &msg
+			return &pb.UnwrapResponse{Error: msg}, status.Error(codes.PermissionDenied, msg)
+		}
+	}
+	token, memberID, err := s.v.inviteRedeem.Unwrap(req.GetHandle())
+	if err != nil {
+		code, msg := mapInviteError(err)
+		statusStr, errDetail = inviteErrStatus(code, msg)
+		return &pb.UnwrapResponse{Error: msg}, status.Error(code, msg)
+	}
+	if err := s.v.memberAct.Activate(memberID); err != nil {
+		msg := fmt.Sprintf("invite consumed but member could not be activated: %v", err)
+		statusStr = "error"
+		errDetail = &msg
+		return &pb.UnwrapResponse{Error: msg}, status.Error(codes.Internal, msg)
+	}
+	resultCount = 1
+	return &pb.UnwrapResponse{Token: token, MemberId: memberID}, nil
+}
+
+// inviteCreationPath is the wrap-path binding stamped on invites minted by the
+// admin member-invite surface. LookupWrap/Unwrap pass it to the invite store so
+// a wrap minted by any other surface is rejected (§8.3), and the rune-mcp
+// redeemer checks the same constant. Must stay in sync with the admin issuer
+// and the MCP's baked expected value.
+const inviteCreationPath = "admin.member.invite"
+
+// mapInviteError maps invites.ErrXxx → (gRPC code, message) for the pre-auth
+// redemption RPCs. "Already used" is FailedPrecondition, not NotFound, on
+// purpose: a consumed code presented by someone who never used it is the
+// interception alarm (§8.3). A creation-path mismatch maps to NotFound so this
+// surface does not disclose wraps minted by any other path.
+func mapInviteError(err error) (codes.Code, string) {
+	switch {
+	case errors.As(err, new(invites.ErrInviteConsumed)),
+		errors.As(err, new(invites.ErrInviteExpired)):
+		return codes.FailedPrecondition, err.Error()
+	case errors.As(err, new(invites.ErrInviteCompromised)):
+		return codes.PermissionDenied, err.Error()
+	case errors.As(err, new(invites.ErrInviteNotFound)),
+		errors.As(err, new(invites.ErrCreationPathMismatch)):
+		return codes.NotFound, err.Error()
+	}
+	return codes.Internal, err.Error()
+}
+
+// inviteErrStatus tags a mapped invite error for the audit log: gate refusals
+// are "denied", store/internal failures are "error".
+func inviteErrStatus(code codes.Code, msg string) (string, *string) {
+	if code == codes.Internal {
+		return "error", &msg
+	}
+	return "denied", &msg
 }
