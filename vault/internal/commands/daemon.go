@@ -119,6 +119,16 @@ func runDaemonStart(ctx context.Context) error {
 	}
 	defer inviteStore.Shutdown()
 
+	// Invite delivery (design-decisions §8.3): the log mailer appends one JSON
+	// record per invite; inviteConn is the connection info embedded in the mail
+	// (endpoint + CA pin) so the invitee can dial the vault to redeem.
+	mailer := server.NewLogMailer(cfg.MailLogFile())
+	inviteConn := server.InviteConnInfo{
+		VaultEndpoint: cfg.Members.VaultEndpoint,
+		CAPemURL:      cfg.Members.CAPemURL,
+		CAPemSHA256:   cfg.Members.CAPemSHA256,
+	}
+
 	v := server.NewVault(cfg, store, eng, audit)
 	defer v.Close()
 	// Flip the capture dataplane from the legacy token-role gate to the group
@@ -134,5 +144,10 @@ func runDaemonStart(ctx context.Context) error {
 		"grpc_addr", fmt.Sprintf("%s:%d", cfg.Server.GRPC.Host, cfg.Server.GRPC.Port),
 		"admin_socket", cfg.Server.Admin.Socket)
 
-	return server.Serve(ctx, v, server.AdminFromConfig)
+	// Mount the member-admin routes (register/invite) alongside the token/
+	// role/group routes so the human-invite flow is served over the admin
+	// socket. UseEngineTagStats is intentionally NOT called: the GetTagStats
+	// sole-tag delete-guard seam is excluded per team decision (2026-07-14).
+	adminFactory := server.NewMemberAdminFactory(memberStore, inviteStore, mailer, inviteConn, cfg.InviteTTL())
+	return server.Serve(ctx, v, adminFactory)
 }

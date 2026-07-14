@@ -32,6 +32,7 @@ func newRootCmd() *cobra.Command {
 		newDaemonCmd(),
 		newTokenCmd(),
 		newRoleCmd(),
+		newGroupCmd(),
 		newStatusCmd(),
 		newLogsCmd(),
 	)

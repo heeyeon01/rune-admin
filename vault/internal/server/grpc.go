@@ -71,6 +71,11 @@ func defaultKeyID(_ *Config) string { return "vault-key" }
 // Tokens exposes the token store for the admin UDS server.
 func (v *Vault) Tokens() *tokens.Store { return v.tokens }
 
+// Groups exposes the group RBAC store for the admin route table (group
+// CRUD + grant/revoke + membership listing). Set by the daemon via
+// SetGroups; the admin group routes are only exercised once it is wired.
+func (v *Vault) Groups() *groups.Store { return v.groups }
+
 // Config exposes the resolved config.
 func (v *Vault) Config() *Config { return v.cfg }
 
