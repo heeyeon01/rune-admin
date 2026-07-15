@@ -60,8 +60,9 @@ type EngineParams struct {
 
 // Engine is the vault's runespace client. It owns the full FHE key set
 // (Enc+Eval+Sec) and the gRPC connection, and is the SOLE talker to the
-// runespace engine: Insert encrypts locally then appends; Search sends the
-// plaintext query, decrypts the score blobs, and returns ranked hits.
+// runespace engine: ForwardInsert appends a client-encrypted item verbatim;
+// Search sends the plaintext query, decrypts the score blobs, and returns
+// ranked hits.
 type Engine struct {
 	client *runespace.Client
 	keys   *runespace.Keys
@@ -162,13 +163,6 @@ func ReadEncKeys(p KeysParams) (rmpJSON []byte, mmKey []byte, err error) {
 		return nil, nil, fmt.Errorf("crypto: read %s: %w", mmEncKeyFile, err)
 	}
 	return rmpJSON, mmKey, nil
-}
-
-// Insert encrypts vec (EncKey, RMP+MM) and appends it under a fresh opaque id,
-// which it returns. sealedMeta is stored verbatim in the manifest — the caller
-// is responsible for sealing it (agent_dek) beforehand.
-func (e *Engine) Insert(ctx context.Context, vec []float32, sealedMeta string) (string, error) {
-	return e.client.Insert(ctx, vec, sealedMeta)
 }
 
 // SearchHit is one decrypted, ranked result. Metadata is the stored envelope
