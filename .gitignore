@@ -122,3 +122,9 @@ tests/fixtures/
 
 # Local dev runtime files (config, socket, keys, pid)
 vault/dev/
+
+# Local docs
+*.ko.md
+
+# Local tests
+livetest/
