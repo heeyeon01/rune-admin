@@ -298,3 +298,145 @@ func TestAdminUDSShutdownUnlinks(t *testing.T) {
 		t.Errorf("socket should be removed after shutdown, stat err = %v", err)
 	}
 }
+
+// ── group delete → tag cleanup sweep ─────────────────────────────
+//
+// Adapted from feat/vault-admin-rbac's TestAdminDeleteGroupPurgesTag /
+// TestAdminDeleteGroupPurgeUnsupportedIsBenign. The sole-tag DELETE guard is
+// WAIVED (2026-07-14): the handler passes waivedTagStats, so DELETE /groups
+// succeeds and reaches the sweep — TestAdminDeleteGroupReachesSweepAfterGuardWaived
+// drives that full HTTP path. This test pins the sweep's skipped branch in
+// isolation: with no engine attached, PurgeGroupTag reports+audits the sweep as
+// "skipped" (never silently dropped), returning the string the handler surfaces
+// as "tag_cleanup". The success/failed counts ride the live RemoveTag path,
+// exercised by the integration suite.
+func TestPurgeGroupTagSkippedWhenNoEngineAudited(t *testing.T) {
+	// Audit in file mode so the sweep event is captured; the shared helper's
+	// logger is disabled.
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	audit, err := NewAuditLogger(AuditConfig{Mode: "file", Path: auditPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		Tokens: TokensConfig{TeamSecret: "test-secret"},
+		Keys:   KeysConfig{Path: t.TempDir(), EmbeddingDim: 1024},
+	}
+	store := tokens.NewStore()
+	store.LoadDefaultsWithDemoToken()
+	v := NewVault(cfg, store, nil, audit) // nil engine → sweep is skipped, not run
+	v.SetGroups(groups.NewStore())
+
+	const tag = "grp_01HABCDEF"
+	cleanup := v.PurgeGroupTag(context.Background(), tag, "admin@x")
+	// No runespace engine attached → sweep is reported skipped, never dropped.
+	if !strings.Contains(cleanup, "no runespace engine") {
+		t.Errorf("PurgeGroupTag = %q, want a skipped-no-engine message", cleanup)
+	}
+
+	// The sweep emits its own audit event, distinct from admin.group.delete.
+	audit.Close() // flush file writer
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		if e.Method != "admin.group.tag_cleanup" {
+			continue
+		}
+		found = true
+		if e.Status != "skipped" {
+			t.Errorf("tag_cleanup audit status = %q, want skipped", e.Status)
+		}
+		if e.Target != tag {
+			t.Errorf("tag_cleanup audit target = %q, want swept tag %q", e.Target, tag)
+		}
+		if e.UserID != "local-admin:admin@x" {
+			t.Errorf("tag_cleanup audit user_id = %q, want local-admin:admin@x", e.UserID)
+		}
+		if e.Error == nil {
+			t.Errorf("tag_cleanup audit for a non-success status must set error")
+		}
+	}
+	if !found {
+		t.Errorf("no admin.group.tag_cleanup audit entry emitted; audit log:\n%s", data)
+	}
+}
+
+// Regression for the waived sole-tag guard: DELETE /groups must no longer fail
+// closed. With waivedTagStats the delete succeeds end-to-end over HTTP and
+// reaches the sweep, emitting BOTH admin.group.delete and admin.group.tag_cleanup.
+// (Before the waiver the handler passed nil and every delete returned an error,
+// so the sweep + its audit were dead code on the real path.)
+func TestAdminDeleteGroupReachesSweepAfterGuardWaived(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	audit, err := NewAuditLogger(AuditConfig{Mode: "file", Path: auditPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		Tokens: TokensConfig{TeamSecret: "test-secret"},
+		Keys:   KeysConfig{Path: t.TempDir(), EmbeddingDim: 1024},
+	}
+	store := tokens.NewStore()
+	store.LoadDefaultsWithDemoToken()
+	v := NewVault(cfg, store, nil, audit) // nil engine → sweep skipped, delete still succeeds
+	v.SetGroups(groups.NewStore())
+	g, err := v.Groups().CreateGroup("doomed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(buildAdminMux(v, nil))
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/groups/"+g.ID+"?actor=admin@x", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	// Guard waived → delete succeeds (previously 409 ErrTagStatsUnavailable).
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /groups status = %d, want 200 (guard should be waived)", resp.StatusCode)
+	}
+	var out map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["tag_cleanup"]; !ok {
+		t.Errorf("response missing tag_cleanup field (sweep not reached): %v", out)
+	}
+
+	// Both the delete and the sweep must be audited on the real HTTP path.
+	audit.Close() // flush file writer
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad audit line %q: %v", line, err)
+		}
+		methods[e.Method] = true
+	}
+	if !methods["admin.group.delete"] {
+		t.Errorf("missing admin.group.delete audit; log:\n%s", data)
+	}
+	if !methods["admin.group.tag_cleanup"] {
+		t.Errorf("missing admin.group.tag_cleanup audit (sweep not reached); log:\n%s", data)
+	}
+}

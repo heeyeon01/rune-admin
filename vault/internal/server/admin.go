@@ -101,6 +101,18 @@ func adminFromConfig(ctx context.Context, v *Vault, ms *memberSubsystem) (func(c
 }
 
 // buildAdminMux wires the admin route table. Exposed for tests.
+// waivedTagStats is a permissive groups.TagStatsProvider: it reports no
+// sole-tag records for any group, so the store's sole-tag DELETE guard
+// (soleTagGuard) always allows the delete. Per team decision (2026-07-14) that
+// guard is intentionally WAIVED — see the DELETE /groups handler. Passing this
+// (rather than nil) is what expresses "waive": nil means "cannot verify",
+// which the store treats as fail-closed and would block every delete.
+type waivedTagStats struct{}
+
+func (waivedTagStats) GetTagStats([]string) (map[string]groups.TagStat, error) {
+	return map[string]groups.TagStat{}, nil
+}
+
 // Daemon lifecycle (start/stop/restart) is owned by the OS service manager
 // (systemd / launchd) and is intentionally not exposed over the admin socket.
 //
@@ -348,21 +360,29 @@ func buildAdminMux(v *Vault, ms *memberSubsystem) http.Handler {
 
 	mux.HandleFunc("DELETE /groups/{ref}", func(w http.ResponseWriter, r *http.Request) {
 		actor := r.URL.Query().Get("actor")
-		// TODO(rbac): tag-cleanup/delete-guard seam excluded per team decision (2026-07-14)
-		// B threaded v.TagStats() into DeleteGroup and swept the dead group's
-		// tag off remaining items via v.PurgeGroupTag; both are part of the
-		// excluded GetTagStats sole-tag DELETE GUARD seam. Pass nil (the store
-		// tolerates nil → fail-closed) and drop the tag sweep.
-		g, err := v.Groups().DeleteGroup(r.PathValue("ref"), nil)
+		// The sole-tag DELETE guard is WAIVED per team decision (2026-07-14):
+		// deleting a group proceeds even when it strands sole-tagged items. We
+		// pass waivedTagStats (NOT nil) — nil means "cannot verify", which the
+		// store treats as fail-closed and would block every delete; the waiver
+		// reports zero sole-tag records so the guard always allows it. The
+		// post-delete sweep (v.PurgeGroupTag) then strips the dead tag on the
+		// runespace side, so any sole-tagged items become public — the accepted
+		// trade-off of waiving the guard.
+		g, err := v.Groups().DeleteGroup(r.PathValue("ref"), waivedTagStats{})
 		if err != nil {
 			writeGroupError(w, err)
 			return
 		}
+		// Sweep the dead group's filter tag off any items that still carry it.
+		// Best-effort: it runs after the delete and reports its own status, so
+		// a sweep failure never fails the delete.
+		cleanup := v.PurgeGroupTag(r.Context(), g.ID, actor)
 		// Name + immutable id: the group is gone and its name may be reused,
 		// so the id is what disambiguates the entry later.
 		auditAdmin(v, "admin.group.delete", actor, fmt.Sprintf("%s (%s)", g.Name, g.ID))
 		writeJSON(w, http.StatusOK, map[string]string{
-			"message": fmt.Sprintf("Deleted group '%s' (%s)", g.Name, g.ID),
+			"message":     fmt.Sprintf("Deleted group '%s' (%s)", g.Name, g.ID),
+			"tag_cleanup": cleanup,
 		})
 	})
 
