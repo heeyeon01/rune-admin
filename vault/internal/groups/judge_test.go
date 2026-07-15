@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -432,4 +434,57 @@ func TestDeleteCheckTripleGuard(t *testing.T) {
 			t.Errorf("GetTagStats called %d times for a group with children, want 0", len(stats.calls))
 		}
 	})
+}
+
+// TestTagSpaceIsGroupIDsNeverNames pins the invariant the server's fail-open
+// sentinel depends on: everything RecallScope and CaptureTagSet emit — the
+// values that become runespace filter tags — is a group ID (a v4 UUID), never a
+// group name.
+//
+// Why it matters: for a zero-membership caller the server substitutes a
+// non-UUID sentinel ("__rune_no_access__", see server.publicOnlyScopeSentinel)
+// for the empty recall scope, filtering to public-only. That is safe ONLY
+// because a real scope/tag entry can never equal that sentinel. Name validation
+// happily allows a group literally named "__rune_no_access__", so if any path
+// ever leaked a group NAME into the tag space, such a group would collide with
+// the sentinel and defeat the guard. This test fails the moment a name leaks in.
+func TestTagSpaceIsGroupIDsNeverNames(t *testing.T) {
+	// Worst case: a group whose NAME is exactly the server's fail-open sentinel.
+	// (Kept in sync with server.publicOnlyScopeSentinel; groups cannot import
+	// the server package.)
+	const sentinelName = "__rune_no_access__"
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	s := NewStore()
+	g, err := s.CreateGroup(sentinelName, "")
+	if err != nil {
+		t.Fatalf("create group named %q: %v", sentinelName, err)
+	}
+	if g.ID == sentinelName || !uuidV4.MatchString(g.ID) {
+		t.Fatalf("group ID = %q, want a v4 UUID distinct from the name", g.ID)
+	}
+	const user = "user@corp.com"
+	mustGrant(t, s, user, g.ID, RoleWrite) // write ≥ read ⇒ present in both recall and capture
+
+	assertIDSpace := func(label string, got []string) {
+		t.Helper()
+		if len(got) == 0 {
+			t.Fatalf("%s: empty, expected the group's UUID", label)
+		}
+		if slices.Contains(got, sentinelName) {
+			t.Errorf("%s leaked the group NAME %q into the tag space — the fail-open sentinel would collide", label, sentinelName)
+		}
+		for _, tag := range got {
+			if !uuidV4.MatchString(tag) {
+				t.Errorf("%s emitted %q, not a v4 UUID group ID; only IDs may enter the tag space", label, tag)
+			}
+		}
+	}
+
+	assertIDSpace("RecallScope", s.RecallScope(user))
+	capture, err := s.CaptureTagSet(user, nil)
+	if err != nil {
+		t.Fatalf("CaptureTagSet: %v", err)
+	}
+	assertIDSpace("CaptureTagSet", capture)
 }

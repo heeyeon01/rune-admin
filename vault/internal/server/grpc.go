@@ -403,6 +403,14 @@ func (s *VaultGRPC) Insert(ctx context.Context, req *pb.InsertRequest) (*pb.Inse
 // returns only untagged (public) items instead of treating an empty scope as
 // "filtering off" (which would leak every record for the vault to decrypt).
 // Default-deny for private memories (plan §0).
+//
+// SAFE ONLY under the tag-space invariant: every value in a recall scope or a
+// capture tag set is a group ID (a v4 UUID), never a group name. This sentinel
+// is deliberately NOT a UUID, so it can never collide with a real scope entry —
+// even a group literally named "__rune_no_access__" (name validation permits it)
+// still tags with its random UUID id. The invariant is pinned by
+// groups.TestTagSpaceIsGroupIDsNeverNames; if a code path ever leaks a name into
+// the tag space, that test fails and this guard silently breaks.
 const publicOnlyScopeSentinel = "__rune_no_access__"
 
 // ── Search (recall + novelty) ─────────────────────────────────────
