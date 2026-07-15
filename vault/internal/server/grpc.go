@@ -92,6 +92,45 @@ func (v *Vault) Close() error {
 // and attaches no group filter tags (see Insert).
 func (v *Vault) SetGroups(g *groups.Store) { v.groups = g }
 
+// PurgeGroupTag best-effort sweeps a just-deleted group's filter tag off every
+// item that still carries it. It runs AFTER the group is gone: a failure here
+// is audited and reported in the response, never turned into a delete failure.
+// Returns the human status string surfaced as the delete response's
+// "tag_cleanup" field.
+func (v *Vault) PurgeGroupTag(ctx context.Context, tag, actor string) string {
+	status, detail := "success", ""
+	if v.engine == nil {
+		status, detail = "skipped", "tag cleanup skipped: no runespace engine attached"
+	} else if changed, err := v.engine.RemoveGroupTag(ctx, tag); err != nil {
+		status, detail = "failed", fmt.Sprintf("tag cleanup failed: %v", err)
+	} else {
+		detail = fmt.Sprintf("tag cleanup: removed from %d items", changed)
+	}
+	v.auditTagCleanup(actor, status, detail, tag)
+	return detail
+}
+
+// auditTagCleanup records the post-delete tag sweep as its own audit event so a
+// skipped/failed cleanup stays visible independent of the delete entry. target
+// is the swept tag (the deleted group's immutable id).
+func (v *Vault) auditTagCleanup(actor, status, detail, target string) {
+	if v.audit == nil || !v.audit.Enabled() {
+		return
+	}
+	entry := AuditEntry{
+		Timestamp: nowUTCISO(),
+		UserID:    localAdminActor(actor),
+		Method:    "admin.group.tag_cleanup",
+		Status:    status,
+		SourceIP:  "admin-uds",
+		Target:    target,
+	}
+	if status != "success" {
+		entry.Error = &detail
+	}
+	v.audit.Log(entry)
+}
+
 // memberDirectory is the subset of *members.Store the dataplane needs: email →
 // (member id, status) resolution for the judge key and the member-status gate.
 type memberDirectory interface {

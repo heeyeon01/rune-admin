@@ -194,6 +194,13 @@ func (e *Engine) Search(ctx context.Context, vec []float32, topK int, filterScop
 	return out, nil
 }
 
+// RemoveGroupTag strips a deleted group's filter tag off every item that still
+// carries it, returning how many items changed. Thin wrapper over the SDK's
+// bulk RemoveTag — server-side, idempotent, re-runnable.
+func (e *Engine) RemoveGroupTag(ctx context.Context, tag string) (uint64, error) {
+	return e.client.RemoveTag(ctx, tag)
+}
+
 // Close releases the gRPC connection and the cgo key handles. Idempotent.
 func (e *Engine) Close() error {
 	var first error
