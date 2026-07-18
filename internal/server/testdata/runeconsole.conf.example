@@ -45,6 +45,11 @@ tokens:
 audit:
   mode: file+stdout         # one of: "", file, stdout, file+stdout
   path: /opt/rune-console/logs/audit.log
+  # How long rotated audit files are kept (default 30). This is the only thing
+  # that expires them — the file count is unbounded — so raise it to whatever
+  # your retention requirement demands and size the disk for
+  # (audit volume x days). Requires a file sink: stdout keeps nothing itself.
+  # retention_days: 365
 
 # storage.db_path — unified store database (runeconsole.db); defaults beside
 # tokens_file. Keep this key commented out: a config carrying storage: cannot

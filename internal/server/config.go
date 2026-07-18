@@ -215,6 +215,22 @@ func (c *Config) MailLogFile() string {
 type AuditConfig struct {
 	Mode string `yaml:"mode"`
 	Path string `yaml:"path"`
+	// RetentionDays is how long rotated audit files are kept, and it is the
+	// ONLY thing that expires them — the rotated-file count is unbounded on
+	// purpose, so "keep N days" means N days no matter how often volume forces
+	// a rotation. Unset (0) keeps the 30-day default; the size of the directory
+	// is therefore audit volume × retention, which the operator sizes for.
+	// Only meaningful with a file sink: stdout has no retention of its own.
+	RetentionDays int `yaml:"retention_days"`
+}
+
+// AuditRetentionDays returns the configured audit retention, defaulting to 30
+// days when unset.
+func (c *Config) AuditRetentionDays() int {
+	if c.Audit.RetentionDays > 0 {
+		return c.Audit.RetentionDays
+	}
+	return defaultAuditRetentionDays
 }
 
 // StorageConfig configures the unified store database (runeconsole.db) that
@@ -391,6 +407,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Tokens.TokensFile == "" {
 		errs = append(errs, "tokens.tokens_file is required")
+	}
+	// A retention that cannot take effect is worse than none: the operator
+	// believes the requirement is met. Both ways of getting that wrong are
+	// refused rather than silently normalized — a negative value (which would
+	// otherwise fall back to the default) and a value set without a file sink
+	// to apply it to (stdout keeps nothing of its own; whatever collects the
+	// process output decides).
+	if c.Audit.RetentionDays < 0 {
+		errs = append(errs, "audit.retention_days must be positive (omit it for the default)")
+	}
+	if c.Audit.RetentionDays > 0 && !ParseAuditMode(c.Audit.Mode).File {
+		errs = append(errs, "audit.retention_days requires audit.mode to include file (stdout alone is not retained)")
 	}
 	if len(errs) > 0 {
 		return errors.New("config invalid:\n  - " + strings.Join(errs, "\n  - "))

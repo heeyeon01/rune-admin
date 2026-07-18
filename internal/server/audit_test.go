@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"google.golang.org/grpc/peer"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func TestParseAuditMode(t *testing.T) {
@@ -152,5 +153,113 @@ func TestRoundTo(t *testing.T) {
 		if got != c.want {
 			t.Errorf("roundTo(%v,2) = %v, want %v", c.in, got, c.want)
 		}
+	}
+}
+
+// rotatorFor digs out the rotating file sink so the retention policy can be
+// asserted directly. It reaches into the logger on purpose: retention is a
+// promise about files that no longer exist, so the only way to catch a
+// regression before the deadline passes is to check the policy itself.
+func rotatorFor(t *testing.T, cfg AuditConfig) *lumberjack.Logger {
+	t.Helper()
+	l, err := NewAuditLogger(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	for _, w := range l.writers {
+		if rot, ok := w.(*lumberjack.Logger); ok {
+			return rot
+		}
+	}
+	t.Fatal("no rotating file sink was wired")
+	return nil
+}
+
+func TestAuditRetentionDefaultsAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]struct {
+		days int
+		want int
+	}{
+		"unset uses the default": {days: 0, want: defaultAuditRetentionDays},
+		"explicit value is used": {days: 365, want: 365},
+		"below the default too":  {days: 7, want: 7},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rot := rotatorFor(t, AuditConfig{
+				Mode:          "file",
+				Path:          filepath.Join(dir, name+".log"),
+				RetentionDays: tc.days,
+			})
+			if rot.MaxAge != tc.want {
+				t.Errorf("MaxAge = %d, want %d", rot.MaxAge, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuditRetentionIsNotCappedByFileCount(t *testing.T) {
+	// Lumberjack expires a file when EITHER limit is hit, so a backup cap would
+	// discard entries inside the retention window as soon as volume forced more
+	// rotations than the cap — a shortfall that only shows up under load, long
+	// after someone chose the retention value.
+	rot := rotatorFor(t, AuditConfig{
+		Mode:          "file",
+		Path:          filepath.Join(t.TempDir(), "audit.log"),
+		RetentionDays: 365,
+	})
+	if rot.MaxBackups != 0 {
+		t.Errorf("MaxBackups = %d, want 0 (unbounded; age is the only retention policy)", rot.MaxBackups)
+	}
+}
+
+func TestValidateAuditRetention(t *testing.T) {
+	base := func(mode string, days int) *Config {
+		c := &Config{
+			Server: ServerConfig{GRPC: GRPCConfig{Port: 50051, TLS: TLSConfig{Disable: true}}},
+			Keys:   KeysConfig{Path: "/tmp/keys", EmbeddingDim: 1024},
+			Tokens: TokensConfig{RolesFile: "/tmp/roles.yml", TokensFile: "/tmp/tokens.yml"},
+			Audit:  AuditConfig{Mode: mode, RetentionDays: days},
+		}
+		return c
+	}
+	cases := map[string]struct {
+		cfg     *Config
+		wantErr string // empty = must validate
+	}{
+		"file sink with retention":     {cfg: base("file", 365)},
+		"file+stdout with retention":   {cfg: base("file+stdout", 90)},
+		"unset retention, any mode":    {cfg: base("stdout", 0)},
+		"negative is refused":          {cfg: base("file", -1), wantErr: "must be positive"},
+		"stdout cannot retain":         {cfg: base("stdout", 365), wantErr: "requires audit.mode to include file"},
+		"disabled audit cannot retain": {cfg: base("", 365), wantErr: "requires audit.mode to include file"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate accepted it, want %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAuditRetentionDaysAccessor(t *testing.T) {
+	if got := (&Config{}).AuditRetentionDays(); got != defaultAuditRetentionDays {
+		t.Errorf("unset AuditRetentionDays() = %d, want %d", got, defaultAuditRetentionDays)
+	}
+	if got := (&Config{Audit: AuditConfig{RetentionDays: 400}}).AuditRetentionDays(); got != 400 {
+		t.Errorf("AuditRetentionDays() = %d, want 400", got)
 	}
 }

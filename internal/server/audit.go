@@ -15,6 +15,12 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// defaultAuditRetentionDays is how long rotated audit files are kept when
+// audit.retention_days is unset. It is a floor chosen for operability, not a
+// compliance answer: a deployment under a retention requirement is expected to
+// set the value its regime demands.
+const defaultAuditRetentionDays = 30
+
 // AuditMode parses AuditConfig.Mode strings into per-sink booleans.
 // Valid values: "", "file", "stdout", "file+stdout".
 type AuditMode struct {
@@ -77,14 +83,22 @@ func NewAuditLogger(cfg AuditConfig) (*AuditLogger, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			return nil, fmt.Errorf("audit: mkdir log dir: %w", err)
 		}
-		// Lumberjack handles daily-ish rotation by size + age. Retention is
-		// 30 days; the size cap is high enough that audit volume drives
-		// rotation by age, not size.
+		retention := cfg.RetentionDays
+		if retention <= 0 {
+			retention = defaultAuditRetentionDays
+		}
+		// Lumberjack expires a file when EITHER limit is exceeded, so MaxBackups
+		// is left unbounded: capping it would silently drop entries inside the
+		// retention window as soon as volume forced more rotations than the cap,
+		// which is exactly the shortfall an audit requirement cannot tolerate —
+		// and it would appear only under load, long after the setting was
+		// chosen. Age is the single policy; MaxSize only decides how often a
+		// file is cut, never how long it survives.
 		rot := &lumberjack.Logger{
 			Filename:   path,
-			MaxSize:    100, // MB
-			MaxAge:     30,
-			MaxBackups: 30,
+			MaxSize:    100, // MB — rotation granularity, not retention
+			MaxAge:     retention,
+			MaxBackups: 0, // unbounded: retention is time-based (see above)
 			LocalTime:  false,
 			Compress:   false,
 		}
